@@ -9,12 +9,122 @@ import {
   ProjectFile,
 } from './types';
 
+function stripLineCommentOutsideStrings(line: string): string {
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    const next = line[i + 1] ?? '';
+    if (ch === '\\' && (inSingle || inDouble)) {
+      i++;
+      continue;
+    }
+    if (ch === "'" && !inDouble) {
+      inSingle = !inSingle;
+      continue;
+    }
+    if (ch === '"' && !inSingle) {
+      inDouble = !inDouble;
+      continue;
+    }
+    if (!inSingle && !inDouble && ch === '/' && next === '/') {
+      return line.slice(0, i);
+    }
+  }
+  return line;
+}
+
+function stripAllCommentsOutsideStrings(content: string): string {
+  let out = '';
+  let inSingle = false;
+  let inDouble = false;
+  let inTripleDouble = false;
+  let inTripleSingle = false;
+  let inLineComment = false;
+  let inBlockComment = false;
+
+  for (let i = 0; i < content.length; i++) {
+    const ch = content[i];
+    const next = content[i + 1] ?? '';
+    const next2 = content[i + 2] ?? '';
+
+    if (inLineComment) {
+      if (ch === '\n') {
+        inLineComment = false;
+        out += '\n';
+      }
+      continue;
+    }
+    if (inBlockComment) {
+      if (ch === '\n') out += '\n';
+      if (ch === '*' && next === '/') {
+        inBlockComment = false;
+        i++;
+      }
+      continue;
+    }
+    if (inTripleDouble) {
+      out += ch;
+      if (ch === '"' && next === '"' && next2 === '"') {
+        out += '""';
+        inTripleDouble = false;
+        i += 2;
+      }
+      continue;
+    }
+    if (inTripleSingle) {
+      out += ch;
+      if (ch === "'" && next === "'" && next2 === "'") {
+        out += "''";
+        inTripleSingle = false;
+        i += 2;
+      }
+      continue;
+    }
+    if (ch === '\\' && (inSingle || inDouble)) {
+      out += ch + next;
+      i++;
+      continue;
+    }
+    if (!inSingle && !inDouble) {
+      if (ch === '/' && next === '/') {
+        inLineComment = true;
+        i++;
+        continue;
+      }
+      if (ch === '/' && next === '*') {
+        inBlockComment = true;
+        i++;
+        continue;
+      }
+      if (ch === '"' && next === '"' && next2 === '"') {
+        inTripleDouble = true;
+        out += '"""';
+        i += 2;
+        continue;
+      }
+      if (ch === "'" && next === "'" && next2 === "'") {
+        inTripleSingle = true;
+        out += "'''";
+        i += 2;
+        continue;
+      }
+    }
+    if (ch === "'" && !inDouble) inSingle = !inSingle;
+    else if (ch === '"' && !inSingle) inDouble = !inDouble;
+    out += ch;
+  }
+
+  return out;
+}
+
 function checkBalancedBraces(content: string, filePath: string): Diagnostic[] {
   const diagnostics: Diagnostic[] = [];
   const stack: Array<{ char: string; line: number; col: number }> = [];
   let inSingleQuote = false;
   let inDoubleQuote = false;
-  let inTripleQuote = false;
+  let inTripleDouble = false;
+  let inTripleSingle = false;
   let inLineComment = false;
   let inBlockComment = false;
 
@@ -36,7 +146,7 @@ function checkBalancedBraces(content: string, filePath: string): Diagnostic[] {
       }
       if (inLineComment) continue;
 
-      if (!inSingleQuote && !inDoubleQuote && !inTripleQuote) {
+      if (!inSingleQuote && !inDoubleQuote && !inTripleDouble && !inTripleSingle) {
         if (ch === '/' && next === '/') {
           inLineComment = true;
           continue;
@@ -47,13 +157,24 @@ function checkBalancedBraces(content: string, filePath: string): Diagnostic[] {
           continue;
         }
         if (ch === '"' && next === '"' && next2 === '"') {
-          inTripleQuote = true;
+          inTripleDouble = true;
           colIdx += 2;
           continue;
         }
-      } else if (inTripleQuote) {
+        if (ch === "'" && next === "'" && next2 === "'") {
+          inTripleSingle = true;
+          colIdx += 2;
+          continue;
+        }
+      } else if (inTripleDouble) {
         if (ch === '"' && next === '"' && next2 === '"') {
-          inTripleQuote = false;
+          inTripleDouble = false;
+          colIdx += 2;
+        }
+        continue;
+      } else if (inTripleSingle) {
+        if (ch === "'" && next === "'" && next2 === "'") {
+          inTripleSingle = false;
           colIdx += 2;
         }
         continue;
@@ -129,7 +250,8 @@ function extractTopLevelBlock(
   let depth = 0;
   let inSingle = false;
   let inDouble = false;
-  let inTriple = false;
+  let inTripleDouble = false;
+  let inTripleSingle = false;
   let inLineComment = false;
   let inBlockComment = false;
 
@@ -150,9 +272,16 @@ function extractTopLevelBlock(
       }
       continue;
     }
-    if (inTriple) {
+    if (inTripleDouble) {
       if (ch === '"' && next === '"' && next2 === '"') {
-        inTriple = false;
+        inTripleDouble = false;
+        i += 2;
+      }
+      continue;
+    }
+    if (inTripleSingle) {
+      if (ch === "'" && next === "'" && next2 === "'") {
+        inTripleSingle = false;
         i += 2;
       }
       continue;
@@ -172,7 +301,12 @@ function extractTopLevelBlock(
         continue;
       }
       if (ch === '"' && next === '"' && next2 === '"') {
-        inTriple = true;
+        inTripleDouble = true;
+        i += 2;
+        continue;
+      }
+      if (ch === "'" && next === "'" && next2 === "'") {
+        inTripleSingle = true;
         i += 2;
         continue;
       }
@@ -197,7 +331,8 @@ function extractTopLevelBlock(
         let innerDepth = 0;
         let s = false;
         let d = false;
-        let t = false;
+        let td = false;
+        let ts = false;
         for (let j = openBraceIdx; j < content.length; j++) {
           const c = content[j];
           const n = content[j + 1] ?? '';
@@ -206,12 +341,17 @@ function extractTopLevelBlock(
             j++;
             continue;
           }
-          if (!s && !d && c === '"' && n === '"' && n2 === '"') {
-            t = !t;
+          if (!s && !d && !ts && c === '"' && n === '"' && n2 === '"') {
+            td = !td;
             j += 2;
             continue;
           }
-          if (t) continue;
+          if (!s && !d && !td && c === "'" && n === "'" && n2 === "'") {
+            ts = !ts;
+            j += 2;
+            continue;
+          }
+          if (td || ts) continue;
           if (c === "'" && !d) s = !s;
           else if (c === '"' && !s) d = !d;
           else if (!s && !d) {
@@ -237,15 +377,21 @@ function extractTopLevelBlock(
   return null;
 }
 
-function parseVersionCatalog(files: ProjectFile[]): Map<string, string> {
-  const catalog = new Map<string, string>();
+interface VersionCatalog {
+  libraries: Map<string, string>;
+  plugins: Map<string, { id: string; version?: string }>;
+}
+
+function parseVersionCatalog(files: ProjectFile[]): VersionCatalog {
+  const libraries = new Map<string, string>();
+  const plugins = new Map<string, { id: string; version?: string }>();
   const toml = files.find((f) => f.path.endsWith('libs.versions.toml'));
-  if (!toml) return catalog;
+  if (!toml) return { libraries, plugins };
 
   const versions = new Map<string, string>();
   let section = '';
   for (const rawLine of toml.content.replace(/\r\n/g, '\n').split('\n')) {
-    const line = rawLine.replace(/#.*$/, '').trim();
+    const line = rawLine.replace(/#(?=(?:[^"']*["'][^"']*["'])*[^"']*$).*$/, '').trim();
     if (!line) continue;
     const secMatch = line.match(/^\[([a-zA-Z0-9_-]+)\]$/);
     if (secMatch) {
@@ -264,7 +410,7 @@ function parseVersionCatalog(files: ProjectFile[]): Map<string, string> {
 
       const strCoord = rhs.match(/^["']([^:]+):([^:]+)(?::([^"']+))?["']$/);
       if (strCoord) {
-        catalog.set(`libs.${alias}`, `${strCoord[1]}:${strCoord[2]}:${strCoord[3] ?? 'BOM'}`);
+        libraries.set(`libs.${alias}`, `${strCoord[1]}:${strCoord[2]}:${strCoord[3] ?? 'BOM'}`);
         continue;
       }
 
@@ -276,16 +422,35 @@ function parseVersionCatalog(files: ProjectFile[]): Map<string, string> {
       const ver = verLiteral ?? (verRef ? versions.get(verRef) : undefined) ?? 'BOM';
 
       if (module) {
-        catalog.set(`libs.${alias}`, `${module}:${ver}`);
+        libraries.set(`libs.${alias}`, `${module}:${ver}`);
       } else if (group && name) {
-        catalog.set(`libs.${alias}`, `${group}:${name}:${ver}`);
+        libraries.set(`libs.${alias}`, `${group}:${name}:${ver}`);
+      }
+    } else if (section === 'plugins') {
+      const aliasMatch = line.match(/^([a-zA-Z0-9_.-]+)\s*=\s*(.+)$/);
+      if (!aliasMatch) continue;
+      const alias = aliasMatch[1].replace(/-/g, '.');
+      const rhs = aliasMatch[2].trim();
+
+      const shortMatch = rhs.match(/^["']([^:]+):([^"']+)["']$/);
+      if (shortMatch) {
+        plugins.set(`libs.plugins.${alias}`, { id: shortMatch[1], version: shortMatch[2] });
+        continue;
+      }
+
+      const id = rhs.match(/id\s*=\s*["']([^"']+)["']/)?.[1];
+      const verLiteral = rhs.match(/version\s*=\s*["']([^"']+)["']/)?.[1];
+      const verRef = rhs.match(/version\.ref\s*=\s*["']([^"']+)["']/)?.[1];
+      const version = verLiteral ?? (verRef ? versions.get(verRef) : undefined);
+      if (id) {
+        plugins.set(`libs.plugins.${alias}`, { id, version });
       }
     }
   }
-  return catalog;
+  return { libraries, plugins };
 }
 
-function parsePlugins(content: string): GradlePlugin[] {
+function parsePlugins(content: string, catalog: VersionCatalog): GradlePlugin[] {
   const block = extractTopLevelBlock(content, 'plugins');
   const plugins: GradlePlugin[] = [];
 
@@ -293,7 +458,7 @@ function parsePlugins(content: string): GradlePlugin[] {
     const lines = block.body.split('\n');
     let inBlockComment = false;
     lines.forEach((line, idx) => {
-      const trimmed = line.replace(/\/\/.*$/, '').trim();
+      const trimmed = stripLineCommentOutsideStrings(line).trim();
       if (inBlockComment) {
         if (trimmed.includes('*/')) inBlockComment = false;
         return;
@@ -336,12 +501,14 @@ function parsePlugins(content: string): GradlePlugin[] {
         return;
       }
 
-      // `alias(libs.plugins.android.application)`
       const aliasMatch = trimmed.match(/^alias\s*\(\s*([^)]+)\s*\)/);
       if (aliasMatch) {
         const applyFalse = /apply\s+false|apply\(false\)/.test(trimmed);
+        const aliasKey = aliasMatch[1].trim();
+        const resolvedPlugin = catalog.plugins.get(aliasKey);
         plugins.push({
-          id: aliasMatch[1].trim(),
+          id: resolvedPlugin?.id ?? aliasKey,
+          version: resolvedPlugin?.version,
           apply: !applyFalse,
           line: block.startLine + idx,
         });
@@ -350,7 +517,9 @@ function parsePlugins(content: string): GradlePlugin[] {
   }
 
   // Legacy Groovy `apply plugin: '...'`
-  const applyMatches = content.matchAll(/apply\s+plugin\s*:\s*['"]([^'"]+)['"]/g);
+  const applyMatches = stripAllCommentsOutsideStrings(content).matchAll(
+    /apply\s+plugin\s*:\s*['"]([^'"]+)['"]/g
+  );
   for (const m of applyMatches) {
     if (!plugins.some((p) => p.id === m[1])) {
       plugins.push({ id: m[1], apply: true, line: 1 });
@@ -363,15 +532,19 @@ function parsePlugins(content: string): GradlePlugin[] {
 function parseRepositories(content: string): string[] {
   const block = extractTopLevelBlock(content, 'repositories');
   if (!block) return [];
+  return parseRepositoriesFromBody(block.body);
+}
 
+function parseRepositoriesFromBody(body: string): string[] {
+  const clean = stripAllCommentsOutsideStrings(body);
   const repos: string[] = [];
-  if (/mavenCentral\s*\(\s*\)/.test(block.body)) repos.push('mavenCentral');
-  if (/google\s*\(\s*\)/.test(block.body)) repos.push('google');
-  if (/gradlePluginPortal\s*\(\s*\)/.test(block.body)) repos.push('gradlePluginPortal');
-  if (/mavenLocal\s*\(\s*\)/.test(block.body)) repos.push('mavenLocal');
-  if (/jcenter\s*\(\s*\)/.test(block.body)) repos.push('jcenter');
+  if (/\bmavenCentral\s*(?:\(\s*\)|\{)/.test(clean)) repos.push('mavenCentral');
+  if (/\bgoogle\s*(?:\(\s*\)|\{)/.test(clean)) repos.push('google');
+  if (/\bgradlePluginPortal\s*(?:\(\s*\)|\{)/.test(clean)) repos.push('gradlePluginPortal');
+  if (/\bmavenLocal\s*(?:\(\s*\)|\{)/.test(clean)) repos.push('mavenLocal');
+  if (/\bjcenter\s*(?:\(\s*\)|\{)/.test(clean)) repos.push('jcenter');
 
-  const customMavenMatches = block.body.matchAll(/url\s*=?\s*(?:uri\s*\(\s*)?['"]([^'"]+)['"]/g);
+  const customMavenMatches = clean.matchAll(/url\s*=?\s*(?:uri\s*\(\s*)?['"]([^'"]+)['"]/g);
   for (const m of customMavenMatches) {
     repos.push(m[1]);
   }
@@ -401,7 +574,8 @@ function mapToStandardScope(rawScope: string): DependencyScope | null {
   if (
     rawScope === 'androidTestImplementation' ||
     rawScope === 'testCompileOnly' ||
-    rawScope === 'testCompile'
+    rawScope === 'testCompile' ||
+    rawScope === 'debugTestImplementation'
   ) {
     return 'testImplementation';
   }
@@ -415,18 +589,27 @@ function parseDependencies(
   content: string,
   filePath: string,
   errors: Diagnostic[],
-  catalog: Map<string, string>
+  catalog: VersionCatalog
 ): GradleDependency[] {
   const block = extractTopLevelBlock(content, 'dependencies');
   if (!block) return [];
+  return parseDependenciesFromBody(block.body, block.startLine, filePath, errors, catalog);
+}
 
+function parseDependenciesFromBody(
+  body: string,
+  startLine: number,
+  filePath: string,
+  errors: Diagnostic[],
+  catalog: VersionCatalog
+): GradleDependency[] {
   const deps: GradleDependency[] = [];
-  const lines = block.body.split('\n');
+  const lines = body.split('\n');
   let inBlockComment = false;
   let nestedExclusionDepth = 0;
 
   lines.forEach((rawLine, idx) => {
-    const lineNoComments = rawLine.replace(/\/\/.*$/, '').trim();
+    const lineNoComments = stripLineCommentOutsideStrings(rawLine).trim();
     if (inBlockComment) {
       if (lineNoComments.includes('*/')) inBlockComment = false;
       return;
@@ -437,7 +620,6 @@ function parseDependencies(
     }
     if (!lineNoComments) return;
 
-    // Skip inner configuration closure like `{ exclude(group = "...") }`
     if (nestedExclusionDepth > 0) {
       for (const ch of lineNoComments) {
         if (ch === '{') nestedExclusionDepth++;
@@ -446,14 +628,13 @@ function parseDependencies(
       return;
     }
 
-    const lineNumber = block.startLine + idx;
+    const lineNumber = startLine + idx;
     const scopeMatch = lineNoComments.match(/^([a-zA-Z_]\w*)\s*(\(|\s)/);
     if (!scopeMatch) return;
 
     const rawScope = scopeMatch[1];
     const scope = mapToStandardScope(rawScope);
     if (!scope) {
-      // Check if line opens a nested block (e.g. constraints {)
       if (lineNoComments.includes('{')) {
         nestedExclusionDepth = 1;
       }
@@ -466,9 +647,24 @@ function parseDependencies(
 
     const projectMatch = lineNoComments.match(/project\s*\(\s*['"]([^'"]+)['"]\s*\)/);
     if (projectMatch) {
+      const normalizedProj = projectMatch[1].startsWith(':')
+        ? projectMatch[1]
+        : `:${projectMatch[1]}`;
       deps.push({
         scope,
-        projectPath: projectMatch[1],
+        projectPath: normalizedProj,
+        raw: lineNoComments,
+        line: lineNumber,
+      });
+      return;
+    }
+
+    // Gradle Type-Safe Project Accessor: `implementation(projects.core)`
+    const typeSafeProjectMatch = lineNoComments.match(/\bprojects\.([a-zA-Z0-9_]+)\b/);
+    if (typeSafeProjectMatch) {
+      deps.push({
+        scope,
+        projectPath: `:${typeSafeProjectMatch[1]}`,
         raw: lineNoComments,
         line: lineNumber,
       });
@@ -478,7 +674,7 @@ function parseDependencies(
     // Version catalog reference: `implementation(libs.androidx.core.ktx)`
     const catalogMatch = lineNoComments.match(/\b(libs\.[a-zA-Z0-9_.]+)\b/);
     if (catalogMatch) {
-      const resolved = catalog.get(catalogMatch[1]);
+      const resolved = catalog.libraries.get(catalogMatch[1]);
       if (resolved) {
         const [group, artifact, version] = resolved.split(':');
         deps.push({
@@ -547,7 +743,6 @@ function parseDependencies(
       return;
     }
 
-    // If line is e.g. `implementation platform(...)` spanning multiple lines or variable reference `implementation(deps.foo)`
     if (/^[a-zA-Z_]\w*\s*\([^)]+$/.test(lineNoComments)) {
       return;
     }
@@ -567,11 +762,13 @@ function parseDependencies(
 
 function parseCustomTasks(content: string): CustomGradleTask[] {
   const tasks: CustomGradleTask[] = [];
-  const registerRegex = /tasks\.register\s*(?:<[^>]+>)?\s*\(\s*['"]([^'"]+)['"]\s*\)\s*\{/g;
+  const registerRegex =
+    /(?:tasks\.register\s*(?:<[^>]+>)?\s*\(\s*['"]([^'"]+)['"]\s*\)|task\s+([a-zA-Z_]\w*)(?:\s*\([^)]*\))?)\s*\{/g;
   let match: RegExpExecArray | null;
 
   while ((match = registerRegex.exec(content)) !== null) {
-    const taskName = match[1];
+    const taskName = match[1] ?? match[2];
+    if (!taskName) continue;
     const openBraceIdx = content.indexOf('{', match.index);
     const startLine = content.slice(0, openBraceIdx).split('\n').length;
 
@@ -611,47 +808,136 @@ function parseCustomTasks(content: string): CustomGradleTask[] {
   return tasks;
 }
 
+function parseJavaVersion(content: string): number | undefined {
+  const clean = stripAllCommentsOutsideStrings(content);
+  const toolchain = clean.match(/JavaLanguageVersion\.of\s*\(\s*(\d+)\s*\)/)?.[1];
+  if (toolchain) return Number(toolchain);
+
+  const jvmToolchain = clean.match(/jvmToolchain\s*\(\s*(\d+)\s*\)/)?.[1];
+  if (jvmToolchain) return Number(jvmToolchain);
+
+  const ver1x = clean.match(/(?:VERSION_1_|['"]1\.)(\d+)/)?.[1];
+  if (ver1x) return Number(ver1x);
+
+  const verN =
+    clean.match(/VERSION_(\d+)/)?.[1] ??
+    clean.match(/jvmTarget\s*=?\s*['"]?(\d+)['"]?/)?.[1] ??
+    clean.match(/sourceCompatibility\s*=?\s*['"]?(\d+)['"]?/)?.[1];
+  return verN ? Number(verN) : undefined;
+}
+
+interface SharedRootConfig {
+  repositories: string[];
+  dependencies: GradleDependency[];
+  group?: string;
+  version?: string;
+  javaVersion?: number;
+}
+
+function parseSharedRootConfig(
+  rootContent: string,
+  rootBuildPath: string,
+  catalog: VersionCatalog
+): SharedRootConfig {
+  const repositories: string[] = [];
+  const dependencies: GradleDependency[] = [];
+  let group: string | undefined;
+  let version: string | undefined;
+  let javaVersion: number | undefined;
+
+  for (const blockName of ['allprojects', 'subprojects']) {
+    const block = extractTopLevelBlock(rootContent, blockName);
+    if (!block) continue;
+
+    const repoBlock = extractTopLevelBlock(block.body, 'repositories');
+    if (repoBlock) {
+      for (const r of parseRepositoriesFromBody(repoBlock.body)) {
+        if (!repositories.includes(r)) repositories.push(r);
+      }
+    }
+
+    const depBlock = extractTopLevelBlock(block.body, 'dependencies');
+    if (depBlock) {
+      const dummyErrors: Diagnostic[] = [];
+      dependencies.push(
+        ...parseDependenciesFromBody(
+          depBlock.body,
+          block.startLine + depBlock.startLine - 1,
+          rootBuildPath,
+          dummyErrors,
+          catalog
+        )
+      );
+    }
+
+    const cleanBody = stripAllCommentsOutsideStrings(block.body);
+    group = group ?? cleanBody.match(/group\s*=\s*['"]([^'"]+)['"]/)?.[1];
+    version = version ?? cleanBody.match(/version\s*=\s*['"]([^'"]+)['"]/)?.[1];
+    javaVersion = javaVersion ?? parseJavaVersion(block.body);
+  }
+
+  return { repositories, dependencies, group, version, javaVersion };
+}
+
 function parseModule(
   modulePath: string,
   buildFile: ProjectFile,
   settingsRepos: string[],
-  catalog: Map<string, string>
+  catalog: VersionCatalog,
+  sharedRoot: SharedRootConfig
 ): ParsedModule {
   const dsl: 'groovy' | 'kotlin' = buildFile.path.endsWith('.kts') ? 'kotlin' : 'groovy';
   const dirPrefix = modulePath ? `${modulePath.replace(/^:/, '').replace(/:/g, '/')}/` : '';
   const content = buildFile.content;
   const configErrors = checkBalancedBraces(content, buildFile.path);
 
-  const plugins = parsePlugins(content);
+  const plugins = parsePlugins(content, catalog);
   const localRepos = parseRepositories(content);
-  const repositories = localRepos.length > 0 ? localRepos : settingsRepos;
-  const dependencies = parseDependencies(content, buildFile.path, configErrors, catalog);
+  const inheritedRepos =
+    modulePath !== '' && sharedRoot.repositories.length > 0
+      ? sharedRoot.repositories
+      : settingsRepos;
+  const repositories =
+    localRepos.length > 0
+      ? localRepos
+      : inheritedRepos.length > 0
+      ? inheritedRepos
+      : settingsRepos;
+
+  const localDeps = parseDependencies(content, buildFile.path, configErrors, catalog);
+  const dependencies =
+    modulePath !== '' && sharedRoot.dependencies.length > 0
+      ? [...localDeps, ...sharedRoot.dependencies]
+      : localDeps;
+
   const customTasks = parseCustomTasks(content);
 
-  const groupMatch = content.match(/group\s*=\s*['"]([^'"]+)['"]/);
-  const versionMatch = content.match(/version\s*=\s*['"]([^'"]+)['"]/);
-  const javaVersionMatch =
-    content.match(/JavaLanguageVersion\.of\s*\(\s*(\d+)\s*\)/) ??
-    content.match(/VERSION_(\d+)/) ??
-    content.match(/jvmTarget\s*=\s*['"]?(\d+)['"]?/) ??
-    content.match(/sourceCompatibility\s*=\s*['"]?(\d+)['"]?/);
+  const cleanContent = stripAllCommentsOutsideStrings(content);
+  const groupMatch = cleanContent.match(/group\s*=\s*['"]([^'"]+)['"]/);
+  const versionMatch = cleanContent.match(/version\s*=\s*['"]([^'"]+)['"]/);
+  const javaVersion =
+    parseJavaVersion(content) ??
+    (modulePath !== '' ? sharedRoot.javaVersion : undefined) ??
+    21;
+
   const mainClassMatch =
-    content.match(/mainClass\.set\s*\(\s*['"]([^'"]+)['"]\s*\)/) ??
-    content.match(/mainClassName\s*=\s*['"]([^'"]+)['"]/) ??
-    content.match(/mainClass\s*=\s*['"]([^'"]+)['"]/);
+    cleanContent.match(/mainClass\.set\s*\(\s*['"]([^'"]+)['"]\s*\)/) ??
+    cleanContent.match(/mainClassName\s*=\s*['"]([^'"]+)['"]/) ??
+    cleanContent.match(/mainClass\s*=\s*['"]([^'"]+)['"]/);
 
   const androidBlock = extractTopLevelBlock(content, 'android');
   let androidConfig: ParsedModule['androidConfig'] = null;
   if (androidBlock) {
-    const ns = androidBlock.body.match(/namespace\s*=?\s*['"]([^'"]+)['"]/)?.[1];
+    const cleanAndroid = stripAllCommentsOutsideStrings(androidBlock.body);
+    const ns = cleanAndroid.match(/namespace\s*=?\s*['"]([^'"]+)['"]/)?.[1];
     const compileSdk =
-      Number(androidBlock.body.match(/compileSdk(?:Version)?\s*=?\s*(\d+)/)?.[1]) || undefined;
-    const appId = androidBlock.body.match(/applicationId\s*=?\s*['"]([^'"]+)['"]/)?.[1];
+      Number(cleanAndroid.match(/compileSdk(?:Version)?\s*=?\s*(\d+)/)?.[1]) || undefined;
+    const appId = cleanAndroid.match(/applicationId\s*=?\s*['"]([^'"]+)['"]/)?.[1];
     const minSdk =
-      Number(androidBlock.body.match(/minSdk(?:Version)?\s*=?\s*(\d+)/)?.[1]) || undefined;
+      Number(cleanAndroid.match(/minSdk(?:Version)?\s*=?\s*(\d+)/)?.[1]) || undefined;
     const targetSdk =
-      Number(androidBlock.body.match(/targetSdk(?:Version)?\s*=?\s*(\d+)/)?.[1]) || undefined;
-    const versionName = androidBlock.body.match(/versionName\s*=?\s*['"]([^'"]+)['"]/)?.[1];
+      Number(cleanAndroid.match(/targetSdk(?:Version)?\s*=?\s*(\d+)/)?.[1]) || undefined;
+    const versionName = cleanAndroid.match(/versionName\s*=?\s*['"]([^'"]+)['"]/)?.[1];
     androidConfig = {
       namespace: ns,
       compileSdk,
@@ -662,7 +948,6 @@ function parseModule(
     };
   }
 
-  // Only warn if external deps exist and neither module nor settings.gradle defines repositories
   const hasExternalDeps = dependencies.some((d) => !d.projectPath && d.version !== 'local');
   if (hasExternalDeps && repositories.length === 0) {
     configErrors.push({
@@ -684,9 +969,10 @@ function parseModule(
     plugins,
     repositories,
     dependencies,
-    group: groupMatch?.[1] ?? 'com.ejemplo',
-    version: versionMatch?.[1] ?? '1.0.0',
-    javaVersion: Number(javaVersionMatch?.[1]) || 21,
+    group: groupMatch?.[1] ?? (modulePath !== '' ? sharedRoot.group : undefined) ?? 'com.ejemplo',
+    version:
+      versionMatch?.[1] ?? (modulePath !== '' ? sharedRoot.version : undefined) ?? '1.0.0',
+    javaVersion,
     mainClass: mainClassMatch?.[1] ?? null,
     androidConfig,
     customTasks,
@@ -720,14 +1006,41 @@ export function parseGradleProject(files: ProjectFile[]): ParsedGradleProject {
 
   if (settingsFile) {
     settingsErrors.push(...checkBalancedBraces(settingsFile.content, settingsFile.path));
-    const nameMatch = settingsFile.content.match(/rootProject\.name\s*=\s*['"]([^'"]+)['"]/);
+    const cleanSettings = stripAllCommentsOutsideStrings(settingsFile.content);
+    const nameMatch = cleanSettings.match(/rootProject\.name\s*=\s*['"]([^'"]+)['"]/);
     if (nameMatch) {
       rootProjectName = nameMatch[1];
     }
 
-    // Parse single-line or multi-line `include(...)` declarations
-    const includeMatches = settingsFile.content.matchAll(
-      /include\s*(?:\(([^)]+)\)|([^\n]+))/g
+    // Extract top-level `include(...)` / `include '...'` only (skipping `includeGroupByRegex`, `includeGroup`, `includeBuild`, etc.)
+    let topLevelSettings = '';
+    let braceDepth = 0;
+    let sQuote = false;
+    let dQuote = false;
+    for (let i = 0; i < cleanSettings.length; i++) {
+      const ch = cleanSettings[i];
+      if (ch === '\\' && (sQuote || dQuote)) {
+        if (braceDepth === 0) topLevelSettings += ch + (cleanSettings[i + 1] ?? '');
+        i++;
+        continue;
+      }
+      if (ch === "'" && !dQuote) sQuote = !sQuote;
+      else if (ch === '"' && !sQuote) dQuote = !dQuote;
+      else if (!sQuote && !dQuote) {
+        if (ch === '{') {
+          braceDepth++;
+          continue;
+        }
+        if (ch === '}') {
+          braceDepth = Math.max(0, braceDepth - 1);
+          continue;
+        }
+      }
+      if (braceDepth === 0) topLevelSettings += ch;
+    }
+
+    const includeMatches = topLevelSettings.matchAll(
+      /(?:^|\n)\s*include\b\s*(?:\(([^)]+)\)|((?:['"][^'"]+['"](?:\s*,\s*\n?\s*)?)+))/g
     );
     for (const m of includeMatches) {
       const argText = m[1] ?? m[2] ?? '';
@@ -740,16 +1053,17 @@ export function parseGradleProject(files: ProjectFile[]): ParsedGradleProject {
       }
     }
 
-    // Parse dependencyResolutionManagement { repositories { ... } }
-    const drmBlock = extractTopLevelBlock(settingsFile.content, 'dependencyResolutionManagement');
+    const drmBlock = extractTopLevelBlock(
+      settingsFile.content,
+      'dependencyResolutionManagement'
+    );
     if (drmBlock) {
-      if (/mavenCentral\s*\(\s*\)/.test(drmBlock.body)) settingsRepos.push('mavenCentral');
-      if (/google\s*\(\s*\)/.test(drmBlock.body)) settingsRepos.push('google');
-      if (/gradlePluginPortal\s*\(\s*\)/.test(drmBlock.body)) settingsRepos.push('gradlePluginPortal');
+      for (const repo of parseRepositoriesFromBody(drmBlock.body)) {
+        if (!settingsRepos.includes(repo)) settingsRepos.push(repo);
+      }
     }
   }
 
-  // Auto-discover subproject build.gradle(.kts) files if settings.gradle wasn't included or missed them
   if (includedModules.length === 0) {
     for (const f of files) {
       const subMatch = f.path.match(/^([^/]+)\/build\.gradle(?:\.kts)?$/);
@@ -767,8 +1081,12 @@ export function parseGradleProject(files: ProjectFile[]): ParsedGradleProject {
     files.find((f) => f.path === 'build.gradle.kts') ??
     files.find((f) => f.path === 'build.gradle');
 
+  const sharedRoot: SharedRootConfig = rootBuild
+    ? parseSharedRootConfig(rootBuild.content, rootBuild.path, catalog)
+    : { repositories: [], dependencies: [] };
+
   if (rootBuild) {
-    modules.push(parseModule('', rootBuild, settingsRepos, catalog));
+    modules.push(parseModule('', rootBuild, settingsRepos, catalog, sharedRoot));
   }
 
   for (const mod of includedModules) {
@@ -778,7 +1096,7 @@ export function parseGradleProject(files: ProjectFile[]): ParsedGradleProject {
       files.find((f) => f.path === `${prefix}/build.gradle`);
 
     if (modBuild) {
-      modules.push(parseModule(mod, modBuild, settingsRepos, catalog));
+      modules.push(parseModule(mod, modBuild, settingsRepos, catalog, sharedRoot));
     } else {
       settingsErrors.push({
         severity: 'error',
@@ -791,8 +1109,10 @@ export function parseGradleProject(files: ProjectFile[]): ParsedGradleProject {
     }
   }
 
-  // Fallback virtual root module if user imported raw Java/Kotlin files without a build.gradle
-  if (modules.length === 0 && files.some((f) => f.path.endsWith('.java') || f.path.endsWith('.kt'))) {
+  if (
+    modules.length === 0 &&
+    files.some((f) => f.path.endsWith('.java') || f.path.endsWith('.kt'))
+  ) {
     const hasKotlin = files.some((f) => f.path.endsWith('.kt'));
     modules.push({
       modulePath: '',

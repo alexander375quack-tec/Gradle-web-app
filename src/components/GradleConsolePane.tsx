@@ -80,11 +80,13 @@ export const GradleConsolePane: React.FC<GradleConsolePaneProps> = ({
   const subcommandPresets = [
     { label: 'Subcomandos Gradle...', value: '' },
     { label: './gradlew build', value: './gradlew build' },
+    { label: './gradlew assembleDebug', value: './gradlew assembleDebug' },
     { label: './gradlew clean build', value: './gradlew clean build' },
     { label: './gradlew build -x test', value: './gradlew build -x test' },
     { label: './gradlew test --info', value: './gradlew test --info' },
     { label: './gradlew run', value: './gradlew run' },
     { label: './gradlew jar', value: './gradlew jar' },
+    { label: './gradlew packageDeb', value: './gradlew packageDeb' },
     { label: './gradlew distZip', value: './gradlew distZip' },
     { label: './gradlew javadoc', value: './gradlew javadoc' },
     { label: './gradlew checkstyleMain', value: './gradlew checkstyleMain' },

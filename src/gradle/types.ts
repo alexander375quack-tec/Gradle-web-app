@@ -144,6 +144,7 @@ export interface BuildArtifact {
   kind:
     | 'jar'
     | 'apk'
+    | 'deb'
     | 'bundle'
     | 'zip'
     | 'pom'

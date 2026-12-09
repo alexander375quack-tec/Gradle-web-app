@@ -32,6 +32,156 @@ function fnv1aHash(input: string): string {
   return (hash >>> 0).toString(16).padStart(8, '0');
 }
 
+function writeAscii(buf: Uint8Array, offset: number, str: string, maxLen: number): void {
+  for (let i = 0; i < Math.min(str.length, maxLen); i++) {
+    buf[offset + i] = str.charCodeAt(i) & 0x7f;
+  }
+}
+
+function buildTarArchive(entries: Array<{ name: string; content: Uint8Array; mode?: string }>): Uint8Array {
+  const blocks: Uint8Array[] = [];
+  const encoder = new TextEncoder();
+  const mtimeOctal = Math.floor(Date.now() / 1000).toString(8).padStart(11, '0');
+
+  for (const entry of entries) {
+    const header = new Uint8Array(512);
+    const modeStr = (entry.mode ?? '0000644').padStart(7, '0');
+    const sizeOctal = entry.content.length.toString(8).padStart(11, '0');
+
+    writeAscii(header, 0, entry.name, 100);
+    writeAscii(header, 100, modeStr + '\0', 8);
+    writeAscii(header, 108, '0000000\0', 8);
+    writeAscii(header, 116, '0000000\0', 8);
+    writeAscii(header, 124, sizeOctal + '\0', 12);
+    writeAscii(header, 136, mtimeOctal + '\0', 12);
+    for (let i = 148; i < 156; i++) header[i] = 0x20; // checksum spaces
+    header[156] = 0x30; // '0' regular file
+    writeAscii(header, 257, 'ustar\0', 6);
+    writeAscii(header, 263, '00', 2);
+    writeAscii(header, 265, 'root', 32);
+    writeAscii(header, 297, 'root', 32);
+
+    let checksum = 0;
+    for (let i = 0; i < 512; i++) checksum += header[i];
+    const chkStr = checksum.toString(8).padStart(6, '0') + '\0 ';
+    header.set(encoder.encode(chkStr), 148);
+
+    blocks.push(header);
+    if (entry.content.length > 0) {
+      blocks.push(entry.content);
+      const rem = entry.content.length % 512;
+      if (rem !== 0) {
+        blocks.push(new Uint8Array(512 - rem));
+      }
+    }
+  }
+
+  // Two 512-byte zero blocks terminate tar archive
+  blocks.push(new Uint8Array(1024));
+  const totalLen = blocks.reduce((acc, b) => acc + b.length, 0);
+  const out = new Uint8Array(totalLen);
+  let pos = 0;
+  for (const b of blocks) {
+    out.set(b, pos);
+    pos += b.length;
+  }
+  return out;
+}
+
+async function gzipBytes(raw: Uint8Array): Promise<{ bytes: Uint8Array; compressed: boolean }> {
+  if (typeof CompressionStream !== 'undefined') {
+    try {
+      const cs = new CompressionStream('gzip');
+      const writer = cs.writable.getWriter();
+      const copy = new Uint8Array(raw.length);
+      copy.set(raw);
+      void writer.write(copy).then(() => writer.close());
+      const resp = new Response(cs.readable);
+      const ab = await resp.arrayBuffer();
+      return { bytes: new Uint8Array(ab), compressed: true };
+    } catch {
+      // Fallback to raw tar
+    }
+  }
+  return { bytes: raw, compressed: false };
+}
+
+function buildArArchive(members: Array<{ name: string; content: Uint8Array; mode?: string }>): Uint8Array {
+  const encoder = new TextEncoder();
+  const chunks: Uint8Array[] = [encoder.encode('!<arch>\n')];
+  const mtime = String(Math.floor(Date.now() / 1000));
+
+  for (const m of members) {
+    const header = new Uint8Array(60);
+    header.fill(0x20);
+    writeAscii(header, 0, m.name, 16);
+    writeAscii(header, 16, mtime, 12);
+    writeAscii(header, 28, '0', 6);
+    writeAscii(header, 34, '0', 6);
+    writeAscii(header, 40, m.mode ?? '100644', 8);
+    writeAscii(header, 48, String(m.content.length), 10);
+    header[58] = 0x60; // '`'
+    header[59] = 0x0a; // '\n'
+
+    chunks.push(header);
+    chunks.push(m.content);
+    if (m.content.length % 2 === 1) {
+      chunks.push(new Uint8Array([0x0a]));
+    }
+  }
+
+  const totalLen = chunks.reduce((acc, c) => acc + c.length, 0);
+  const out = new Uint8Array(totalLen);
+  let offset = 0;
+  for (const c of chunks) {
+    out.set(c, offset);
+    offset += c.length;
+  }
+  return out;
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
+async function buildDebArchiveBase64(params: {
+  controlText: string;
+  dataEntries: Array<{ path: string; content: string | Uint8Array; mode?: string }>;
+}): Promise<{ base64: string; sizeBytes: number; extSuffix: string }> {
+  const encoder = new TextEncoder();
+  const controlTar = buildTarArchive([
+    { name: './control', content: encoder.encode(params.controlText), mode: '0000644' },
+  ]);
+  const dataTar = buildTarArchive(
+    params.dataEntries.map((d) => ({
+      name: d.path.startsWith('./') ? d.path : `./${d.path.replace(/^\/+/, '')}`,
+      content: typeof d.content === 'string' ? encoder.encode(d.content) : d.content,
+      mode: d.mode ?? '0000644',
+    }))
+  );
+
+  const ctrlGz = await gzipBytes(controlTar);
+  const dataGz = await gzipBytes(dataTar);
+  const extSuffix = ctrlGz.compressed && dataGz.compressed ? '.gz' : '';
+
+  const debBytes = buildArArchive([
+    { name: 'debian-binary', content: encoder.encode('2.0\n') },
+    { name: `control.tar${extSuffix}`, content: ctrlGz.compressed ? ctrlGz.bytes : controlTar },
+    { name: `data.tar${extSuffix}`, content: dataGz.compressed ? dataGz.bytes : dataTar },
+  ]);
+
+  return {
+    base64: bytesToBase64(debBytes),
+    sizeBytes: debBytes.length,
+    extSuffix,
+  };
+}
+
 export class GradleBuildEngine {
   private buildCache = new Map<string, CachedTaskEntry>();
   private lastWorkspaceHashes = new Map<string, string>();
@@ -89,14 +239,34 @@ export class GradleBuildEngine {
 
   private findModuleTestSources(files: ProjectFile[], mod: ParsedModule): ProjectFile[] {
     const matchesTestExt = (p: string) => p.endsWith('.java') || p.endsWith('.kt');
-    const prefixes = [
-      `${mod.dirPrefix}src/test/`,
-      `${mod.dirPrefix}src/androidTest/`,
-      `${mod.dirPrefix}test/`,
-    ];
+    const prefixes = [`${mod.dirPrefix}src/test/`, `${mod.dirPrefix}test/`];
     return files.filter(
       (f) => prefixes.some((pre) => f.path.startsWith(pre)) && matchesTestExt(f.path)
     );
+  }
+
+  private findModuleAndroidTestSources(files: ProjectFile[], mod: ParsedModule): ProjectFile[] {
+    const matchesTestExt = (p: string) => p.endsWith('.java') || p.endsWith('.kt');
+    const prefix = `${mod.dirPrefix}src/androidTest/`;
+    return files.filter((f) => f.path.startsWith(prefix) && matchesTestExt(f.path));
+  }
+
+  private buildAndroidExecContext(files: ProjectFile[], mod: ParsedModule) {
+    const manifestFile = files.find(
+      (f) => f.path === `${mod.dirPrefix}src/main/AndroidManifest.xml`
+    );
+    const manifestPkg = manifestFile?.content.match(/package\s*=\s*['"]([^'"]+)['"]/)?.[1];
+    const applicationId =
+      mod.androidConfig?.applicationId ??
+      mod.androidConfig?.namespace ??
+      manifestPkg ??
+      (mod.group !== 'com.ejemplo' ? mod.group : 'com.example.app');
+
+    return {
+      applicationId,
+      namespace: mod.androidConfig?.namespace ?? manifestPkg ?? applicationId,
+      versionName: mod.androidConfig?.versionName ?? mod.version,
+    };
   }
 
   private mergeCompiledClasses(
@@ -128,7 +298,9 @@ export class GradleBuildEngine {
     for (const mod of targetModules) {
       const prefix = mod.modulePath ? `${mod.modulePath}:` : ':';
       const isAndroid = Boolean(
-        mod.androidConfig || mod.plugins.some((p) => p.id.includes('android'))
+        mod.androidConfig ||
+          mod.plugins.some((p) => p.id.toLowerCase().includes('android')) ||
+          (files && files.some((f) => f.path === `${mod.dirPrefix}src/main/AndroidManifest.xml`))
       );
       const hasKotlinFiles = files
         ? files.some((f) => f.path.startsWith(mod.dirPrefix) && f.path.endsWith('.kt'))
@@ -360,12 +532,22 @@ export class GradleBuildEngine {
           outputs: [`${mod.dirPrefix}build/reports/lint-results-debug.txt`],
         });
         addNode({
+          id: `${prefix}connectedAndroidTest`,
+          name: 'connectedAndroidTest',
+          module: mod.modulePath,
+          group: 'Android',
+          description: 'Compila y ejecuta pruebas instrumentadas en src/androidTest.',
+          dependsOn: [`${prefix}assembleDebug`],
+          inputs: [`${mod.dirPrefix}src/androidTest`],
+          outputs: [`${mod.dirPrefix}build/reports/androidTests/connected/summary.txt`],
+        });
+        addNode({
           id: `${prefix}connectedCheck`,
           name: 'connectedCheck',
           module: mod.modulePath,
           group: 'Android',
-          description: 'Verifica pruebas instrumentadas (simulado sin emulador ADB).',
-          dependsOn: [`${prefix}testDebugUnitTest`],
+          description: 'Ejecuta todas las verificaciones conectadas y pruebas instrumentadas.',
+          dependsOn: [`${prefix}testDebugUnitTest`, `${prefix}connectedAndroidTest`],
           inputs: [],
           outputs: [],
         });
@@ -576,12 +758,34 @@ export class GradleBuildEngine {
       });
 
       addNode({
+        id: `${prefix}packageDeb`,
+        name: 'packageDeb',
+        module: mod.modulePath,
+        group: 'Distribution',
+        description: 'Compila y empaqueta un paquete instalador Debian (.deb) opcional.',
+        dependsOn: isAndroid ? [`${prefix}assembleDebug`] : [`${prefix}classes`],
+        inputs: [`${mod.dirPrefix}build/`],
+        outputs: [`${mod.dirPrefix}build/outputs/deb/`],
+      });
+
+      addNode({
+        id: `${prefix}deb`,
+        name: 'deb',
+        module: mod.modulePath,
+        group: 'Distribution',
+        description: 'Alias opcional para compilar el paquete Debian (.deb).',
+        dependsOn: [`${prefix}packageDeb`],
+        inputs: [],
+        outputs: [],
+      });
+
+      addNode({
         id: `${prefix}assemble`,
         name: 'assemble',
         module: mod.modulePath,
         group: 'Build',
         description: 'Ensambla todos los artefactos distribuibles.',
-        dependsOn: isAndroid ? [`${prefix}assembleDebug`, `${prefix}jar`] : [`${prefix}jar`],
+        dependsOn: isAndroid ? [`${prefix}assembleDebug`] : [`${prefix}jar`],
         inputs: [],
         outputs: [],
       });
@@ -678,7 +882,10 @@ export class GradleBuildEngine {
       aggregate('checkstyleMain', 'Verification', 'Verifica estilo en todos los módulos.');
       aggregate('jacocoTestReport', 'Verification', 'Genera reporte JaCoCo en todos los módulos.');
       aggregate('check', 'Verification', 'Verifica todos los módulos.');
-      aggregate('jar', 'Build', 'Genera JARs en todos los módulos.');
+      aggregate('jar', 'Build', 'Genera JARs opcionales en todos los módulos.');
+      aggregate('assembleDebug', 'Android', 'Genera el APK Debug en los módulos Android.');
+      aggregate('packageDeb', 'Distribution', 'Compila paquetes .deb en todos los módulos.');
+      aggregate('deb', 'Distribution', 'Alias para compilar paquetes .deb.');
       aggregate('javadoc', 'Documentation', 'Genera Javadoc en todos los módulos.');
       aggregate('sourcesJar', 'Build', 'Genera sources JAR en todos los módulos.');
       aggregate('distZip', 'Distribution', 'Empaqueta distribución ZIP en todos los módulos.');
@@ -689,6 +896,23 @@ export class GradleBuildEngine {
       aggregate('buildNeeded', 'Build', 'Compila proyecto y dependencias.');
       aggregate('buildDependents', 'Build', 'Compila proyecto y dependientes.');
       aggregate('run', 'Application', 'Ejecuta la aplicación principal.');
+
+      // Also include custom tasks defined in the root build.gradle(.kts)
+      const rootMod = parsed.modules.find((m) => m.modulePath === '');
+      if (rootMod) {
+        for (const ct of rootMod.customTasks) {
+          addNode({
+            id: `:${ct.name}`,
+            name: ct.name,
+            module: '',
+            group: 'Custom',
+            description: ct.description,
+            dependsOn: ct.dependsOn.map((dep) => (dep.includes(':') ? dep : `:${dep}`)),
+            inputs: [rootMod.buildFilePath],
+            outputs: [],
+          });
+        }
+      }
     }
 
     // Help / Insight tasks
@@ -1319,13 +1543,22 @@ export class GradleBuildEngine {
       const mod =
         parsed.modules.find((m) => m.modulePath === task.module) ?? parsed.modules[0];
 
-      // Compute deterministic input hash
+      // Compute deterministic input hash (including upstream project(':...') modules)
       const modFiles = files.filter((f) =>
         task.module ? f.path.startsWith(mod.dirPrefix) : true
       );
+      const upstreamProjectPaths = (mod?.dependencies ?? [])
+        .filter((d) => d.projectPath)
+        .map((d) => d.projectPath!);
+      const upstreamFiles = upstreamProjectPaths.flatMap((upPath) => {
+        const upMod = parsed.modules.find((m) => m.modulePath === upPath);
+        if (!upMod) return [];
+        return files.filter((f) => f.path.startsWith(upMod.dirPrefix));
+      });
       const inputFingerprint = JSON.stringify({
         taskId: task.id,
         files: modFiles.map((f) => `${f.path}:${fnv1aHash(f.content)}`),
+        upstream: upstreamFiles.map((f) => `${f.path}:${fnv1aHash(f.content)}`),
         javaVersion: mod?.javaVersion,
         deps: mod?.dependencies.map((d) => d.raw),
       });
@@ -1333,9 +1566,14 @@ export class GradleBuildEngine {
 
       // Handle :clean
       if (task.name === 'clean') {
-        this.buildDirectoryArtifacts.delete(task.module);
+        const matchPrefix = task.module ? `${task.module}:` : ':';
+        for (const key of [...this.buildDirectoryArtifacts.keys()]) {
+          if (task.module ? key.startsWith(matchPrefix) : key.indexOf(':', 1) === -1) {
+            this.buildDirectoryArtifacts.delete(key);
+          }
+        }
         for (const key of [...this.lastWorkspaceHashes.keys()]) {
-          if (key.startsWith(`${task.module}:`)) {
+          if (task.module ? key.startsWith(matchPrefix) : key.indexOf(':', 1) === -1) {
             this.lastWorkspaceHashes.delete(key);
           }
         }
@@ -2123,7 +2361,12 @@ if exist "gradle\\wrapper\\gradle-wrapper.jar" (
             .flatMap((d) => compiledByModule.get(d.projectPath!) ?? []),
         ];
 
-        let results = executeUnitTests(allAvailableMain, testClasses, task.module);
+        let results = executeUnitTests(
+          allAvailableMain,
+          testClasses,
+          task.module,
+          this.buildAndroidExecContext(files, mod)
+        );
         if (flags.testFilter) {
           const pattern = flags.testFilter.toLowerCase();
           results = results.filter(
@@ -2223,12 +2466,18 @@ ${results
         const jarName = `${artifactBase}-${mod.version}.jar`;
         const jarPath = `${mod.dirPrefix}build/libs/${jarName}`;
 
+        const compiledMain = compiledByModule.get(task.module) ?? [];
+        const detectedMain =
+          mod.mainClass ??
+          compiledMain.find((c) => c.methods.some((m) => m.name === 'main'))?.fqcn ??
+          null;
+
         const manifestContent = [
           'Manifest-Version: 1.0',
           `Implementation-Title: ${artifactBase}`,
           `Implementation-Version: ${mod.version}`,
           `Build-Jdk-Spec: ${mod.javaVersion}`,
-          ...(mod.mainClass ? [`Main-Class: ${mod.mainClass}`] : []),
+          ...(detectedMain ? [`Main-Class: ${detectedMain}`] : []),
           'Created-By: Gradle Studio',
           '',
         ].join('\n');
@@ -2293,20 +2542,53 @@ ${results
       }
 
       if (task.name === 'assembleDebug') {
-        const apkPath = `${mod.dirPrefix}build/outputs/apk/debug/${
-          mod.modulePath.replace(/^:/, '') || 'app'
-        }-debug.apk`;
-        const apkSummary = `Android Debug Package Summary
-ApplicationId: ${mod.androidConfig?.applicationId ?? 'com.example.app'}
-Namespace: ${mod.androidConfig?.namespace ?? 'com.example.app'}
+        const androidCtx = this.buildAndroidExecContext(files, mod);
+        const modSlug = mod.modulePath.replace(/^:/, '').replace(/:/g, '-') || 'app';
+        const apkPath = `${mod.dirPrefix}build/outputs/apk/debug/${modSlug}-debug.apk`;
+
+        const compiledMain = compiledByModule.get(task.module) ?? [];
+        const modArtifacts = artifacts.filter(
+          (a) =>
+            a.path.startsWith(`${mod.dirPrefix}build/classes/`) ||
+            a.path.startsWith(`${mod.dirPrefix}build/resources/`)
+        );
+        const manifestContent =
+          files.find((f) => f.path === `${mod.dirPrefix}src/main/AndroidManifest.xml`)?.content ??
+          files.find((f) => f.path.endsWith('AndroidManifest.xml'))?.content ??
+          `<manifest package="${androidCtx.applicationId}"/>`;
+
+        const dexSummary = `DEX\n039\n# Bytecode Dalvik/ART generado por Gradle Studio\n# ApplicationId: ${androidCtx.applicationId}\n# Clases (${compiledMain.length}):\n${compiledMain
+          .map((c) => `  ${c.fqcn} (${c.methods.length} métodos)`)
+          .join('\n')}\n`;
+
+        const apkSummary = `Android Debug APK (${modSlug}-debug.apk) — Paquete de vista previa (Simulador Gradle)
+ApplicationId: ${androidCtx.applicationId}
+Namespace: ${androidCtx.namespace}
 CompileSdk: ${mod.androidConfig?.compileSdk ?? 35}
 MinSdk: ${mod.androidConfig?.minSdk ?? 24}
 TargetSdk: ${mod.androidConfig?.targetSdk ?? 35}
-VersionName: ${mod.androidConfig?.versionName ?? mod.version}
+VersionName: ${androidCtx.versionName}
+Clases compiladas: ${compiledMain.length}
+Recursos empaquetados: ${modArtifacts.filter((a) => a.kind === 'resource').length}
+Entradas APK: AndroidManifest.xml, classes.dex, res/*
+
+Nota importante: Este archivo .apk se genera en el navegador sin Android SDK nativo (aapt2/d8/apksigner),
+por lo que sirve para el emulador Android Studio integrado e inspección. Para generar un APK binario
+firmado e instalable en un teléfono Android real, exporta el proyecto y ejecuta './gradlew assembleDebug'
+con Android SDK local o mediante el flujo de GitHub Actions incluido.
 `;
+
         const zip = new JSZip();
-        zip.file('AndroidManifest.xml', files.find((f) => f.path.endsWith('AndroidManifest.xml'))?.content ?? '<manifest/>');
+        zip.file('AndroidManifest.xml', manifestContent);
+        zip.file('classes.dex', dexSummary);
         zip.file('build-info.txt', apkSummary);
+        for (const art of modArtifacts) {
+          const internalPath = art.path
+            .replace(`${mod.dirPrefix}build/classes/java/main/`, 'classes/')
+            .replace(`${mod.dirPrefix}build/classes/kotlin/main/`, 'classes/')
+            .replace(`${mod.dirPrefix}build/resources/main/`, '');
+          zip.file(internalPath, art.content);
+        }
         const base64 = await zip.generateAsync({ type: 'base64' });
 
         const apkArt: BuildArtifact = {
@@ -2319,8 +2601,16 @@ VersionName: ${mod.androidConfig?.versionName ?? mod.version}
         artifacts.push(apkArt);
         this.buildDirectoryArtifacts.set(task.id, [apkArt]);
         this.lastWorkspaceHashes.set(task.id, cacheKey);
+        this.buildCache.set(cacheKey, {
+          cacheKey,
+          artifacts: [apkArt],
+          testResults: [],
+          compiledClasses: [],
+          timestamp: Date.now(),
+        });
 
         addLog('LIFECYCLE', `> Task ${task.id}`);
+        if (flags.info) addLog('INFO', `APK Debug generado en ${apkPath} (${compiledMain.length} clases).`);
         taskRecords.push({
           taskId: task.id,
           name: task.name,
@@ -2330,7 +2620,122 @@ VersionName: ${mod.androidConfig?.versionName ?? mod.version}
           durationMs: 22,
           startOffsetMs,
           cacheKey,
-          reason: 'Generado APK debug con recursos y clases DEX simuladas',
+          reason: `Generado APK debug (${apkPath})`,
+          dependsOn: task.dependsOn,
+        });
+        continue;
+      }
+
+      if (task.name === 'packageDeb') {
+        const rawBase =
+          mod.androidConfig?.applicationId ??
+          (mod.modulePath ? mod.modulePath.replace(/^:/, '').replace(/:/g, '-') : parsed.rootProjectName);
+        const debPkgName =
+          rawBase
+            .toLowerCase()
+            .replace(/[^a-z0-9+.-]/g, '-')
+            .replace(/^[^a-z0-9]+/, '') || 'gradle-app';
+        const debVersion =
+          (mod.androidConfig?.versionName ?? mod.version)
+            .replace(/[^a-zA-Z0-9.+:~-]/g, '') || '1.0.0';
+        const debFileName = `${debPkgName}_${debVersion}_all.deb`;
+        const debPath = `${mod.dirPrefix}build/outputs/deb/${debFileName}`;
+
+        const compiledMain = compiledByModule.get(task.module) ?? [];
+        const apkArtifact = artifacts.find(
+          (a) => a.kind === 'apk' && a.path.startsWith(mod.dirPrefix)
+        );
+        const classArtifacts = artifacts.filter(
+          (a) => a.kind === 'class' && a.path.startsWith(`${mod.dirPrefix}build/classes/`)
+        );
+
+        const controlText = [
+          `Package: ${debPkgName}`,
+          `Version: ${debVersion}`,
+          'Section: utils',
+          'Priority: optional',
+          'Architecture: all',
+          'Maintainer: Gradle Studio <builder@gradlestudio.local>',
+          `Description: Paquete Debian compilado desde ${parsed.rootProjectName} (${mod.modulePath || ':root'})`,
+          '',
+        ].join('\n');
+
+        const dataEntries: Array<{ path: string; content: string | Uint8Array; mode?: string }> = [];
+        if (apkArtifact && apkArtifact.binaryBase64) {
+          const bin = atob(apkArtifact.binaryBase64);
+          const bytes = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+          const apkName = apkArtifact.path.split('/').pop() ?? 'app-debug.apk';
+          dataEntries.push({
+            path: `usr/share/${debPkgName}/${apkName}`,
+            content: bytes,
+            mode: '0000644',
+          });
+        }
+        for (const clsArt of classArtifacts) {
+          const rel = clsArt.path
+            .replace(`${mod.dirPrefix}build/classes/java/main/`, '')
+            .replace(`${mod.dirPrefix}build/classes/kotlin/main/`, '');
+          dataEntries.push({
+            path: `usr/lib/${debPkgName}/classes/${rel}`,
+            content: clsArt.content,
+            mode: '0000644',
+          });
+        }
+
+        const launcherScript = `#!/bin/sh
+# Lanzador generado por Gradle Studio para ${debPkgName} ${debVersion}
+echo "Paquete ${debPkgName} v${debVersion} instalado en /usr/lib/${debPkgName}"
+`;
+        dataEntries.push({
+          path: `usr/bin/${debPkgName}`,
+          content: launcherScript,
+          mode: '0000755',
+        });
+        dataEntries.push({
+          path: `usr/share/doc/${debPkgName}/README.txt`,
+          content: `Proyecto: ${parsed.rootProjectName}\nMódulo: ${mod.modulePath || ':root'}\nVersión: ${debVersion}\nClases incluidas: ${compiledMain.length}\n`,
+          mode: '0000644',
+        });
+
+        const { base64, sizeBytes, extSuffix } = await buildDebArchiveBase64({
+          controlText,
+          dataEntries,
+        });
+
+        const debContent = `Debian Binary Package (.deb)
+Archivo: ${debPath}
+Formato: ar (debian-binary + control.tar${extSuffix} + data.tar${extSuffix})
+
+--- control ---
+${controlText}
+--- Contenido empaquetado (${dataEntries.length} entradas) ---
+${dataEntries.map((e) => `  /${e.path}`).join('\n')}
+`;
+
+        const debArt: BuildArtifact = {
+          path: debPath,
+          kind: 'deb',
+          sizeBytes,
+          content: debContent,
+          binaryBase64: base64,
+        };
+        artifacts.push(debArt);
+        this.buildDirectoryArtifacts.set(task.id, [debArt]);
+        this.lastWorkspaceHashes.set(task.id, cacheKey);
+
+        addLog('LIFECYCLE', `> Task ${task.id}`);
+        if (flags.info) addLog('INFO', `Paquete Debian generado en ${debPath} (${sizeBytes} bytes).`);
+        taskRecords.push({
+          taskId: task.id,
+          name: task.name,
+          module: task.module,
+          group: task.group,
+          outcome: 'EXECUTED',
+          durationMs: 24,
+          startOffsetMs,
+          cacheKey,
+          reason: `Empaquetado Debian ${debFileName}`,
           dependsOn: task.dependsOn,
         });
         continue;
@@ -2361,7 +2766,7 @@ VersionName: ${mod.androidConfig?.versionName ?? mod.version}
           continue;
         }
 
-        const runResult = runMainEntry(moduleClasses, mod.mainClass);
+        const runResult = runMainEntry(moduleClasses, mod.mainClass, flags.appArgs);
         if (runResult.error) {
           buildFailed = true;
           diagnostics.push({
@@ -2547,7 +2952,22 @@ ${modClasses
         const artifactBase = mod.modulePath ? mod.modulePath.replace(/^:/, '') : parsed.rootProjectName;
         const zip = new JSZip();
         const modSrcs = this.findModuleMainSources(files, mod, true);
-        for (const sf of modSrcs) zip.file(sf.path, sf.content);
+        if (task.name === 'sourcesJar') {
+          for (const sf of modSrcs) zip.file(sf.path, sf.content);
+        } else {
+          const compiledMainArt = artifacts.filter(
+            (a) =>
+              a.path.startsWith(`${mod.dirPrefix}build/classes/`) ||
+              a.path.startsWith(`${mod.dirPrefix}build/resources/`)
+          );
+          for (const art of compiledMainArt) {
+            const internal = art.path
+              .replace(`${mod.dirPrefix}build/classes/java/main/`, 'BOOT-INF/classes/')
+              .replace(`${mod.dirPrefix}build/classes/kotlin/main/`, 'BOOT-INF/classes/')
+              .replace(`${mod.dirPrefix}build/resources/main/`, 'BOOT-INF/classes/');
+            zip.file(internal, art.content);
+          }
+        }
         const suffix = task.name === 'sourcesJar' ? '-sources.jar' : task.name === 'war' ? '.war' : '-boot.jar';
         const summary = `Archivo ${artifactBase}-${mod.version}${suffix}\nEntradas: ${modSrcs.length}`;
         zip.file('META-INF/MANIFEST.MF', `Manifest-Version: 1.0\nMain-Class: ${mod.mainClass ?? ''}\n`);
@@ -2688,6 +3108,147 @@ ${mod.dependencies
           startOffsetMs,
           cacheKey,
           reason: `Publicación ${task.name}`,
+          dependsOn: task.dependsOn,
+        });
+        continue;
+      }
+
+      // Android instrumented tests (`src/androidTest`)
+      if (task.name === 'connectedAndroidTest') {
+        const androidTestSources = this.findModuleAndroidTestSources(files, mod);
+        if (androidTestSources.length === 0) {
+          addLog('LIFECYCLE', `> Task ${task.id} NO-SOURCE`);
+          taskRecords.push({
+            taskId: task.id,
+            name: task.name,
+            module: task.module,
+            group: task.group,
+            outcome: 'NO-SOURCE',
+            durationMs: 1,
+            startOffsetMs,
+            cacheKey,
+            reason: 'Sin archivos en src/androidTest',
+            dependsOn: task.dependsOn,
+          });
+          continue;
+        }
+
+        const allAvailableMain = [
+          ...(compiledByModule.get(task.module) ?? []),
+          ...mod.dependencies
+            .filter((d) => d.projectPath)
+            .flatMap((d) => compiledByModule.get(d.projectPath!) ?? []),
+        ];
+
+        const compiled = compileSources(
+          androidTestSources,
+          task.module,
+          mod.javaVersion,
+          mod.dependencies,
+          allAvailableMain,
+          true
+        );
+
+        diagnostics.push(...compiled.diagnostics);
+        const errors = compiled.diagnostics.filter((d) => d.severity === 'error');
+        if (errors.length > 0) {
+          buildFailed = true;
+          addLog('LIFECYCLE', `> Task ${task.id} FAILED`);
+          for (const err of errors) {
+            addLog('ERROR', `e: ${err.file}:${err.line}:${err.column}: ${err.message}`);
+          }
+          taskRecords.push({
+            taskId: task.id,
+            name: task.name,
+            module: task.module,
+            group: task.group,
+            outcome: 'FAILED',
+            durationMs: 12,
+            startOffsetMs,
+            cacheKey,
+            reason: `${errors.length} error(es) en pruebas instrumentadas`,
+            dependsOn: task.dependsOn,
+          });
+          continue;
+        }
+
+        const androidCtx = this.buildAndroidExecContext(files, mod);
+        let results = executeUnitTests(allAvailableMain, compiled.classes, task.module, androidCtx);
+        if (flags.testFilter) {
+          const pattern = flags.testFilter.toLowerCase();
+          results = results.filter(
+            (r) =>
+              r.className.toLowerCase().includes(pattern) ||
+              r.methodName.toLowerCase().includes(pattern) ||
+              `${r.className}.${r.methodName}`.toLowerCase().includes(pattern)
+          );
+        }
+        testResults.push(...results);
+
+        const failedTests = results.filter((r) => r.status === 'FAILED');
+        const reportContent = `Android Instrumented Test Report (${task.module || ':root'})
+ApplicationId: ${androidCtx.applicationId}
+Total: ${results.length} | Passed: ${results.length - failedTests.length} | Failed: ${failedTests.length}
+------------------------------------------------------------
+${results
+  .map(
+    (r) =>
+      `[${r.status}] ${r.className}#${r.methodName} (${r.durationMs}ms)${
+        r.message ? ` -> ${r.message}` : ''
+      }`
+  )
+  .join('\n')}
+`;
+        artifacts.push({
+          path: `${mod.dirPrefix}build/reports/androidTests/connected/summary.txt`,
+          kind: 'report',
+          sizeBytes: new Blob([reportContent]).size,
+          content: reportContent,
+        });
+
+        if (failedTests.length > 0) {
+          buildFailed = true;
+          addLog('LIFECYCLE', `> Task ${task.id} FAILED`);
+          for (const ft of failedTests) {
+            diagnostics.push({
+              severity: 'error',
+              file: `${mod.dirPrefix}src/androidTest`,
+              line: 1,
+              column: 1,
+              message: `Test instrumentado fallido ${ft.className}.${ft.methodName}: ${ft.message}`,
+              source: 'test',
+            });
+            addLog('ERROR', `${ft.className} > ${ft.methodName}() FAILED: ${ft.message}`);
+          }
+          taskRecords.push({
+            taskId: task.id,
+            name: task.name,
+            module: task.module,
+            group: task.group,
+            outcome: 'FAILED',
+            durationMs: 18,
+            startOffsetMs,
+            cacheKey,
+            reason: `${failedTests.length} de ${results.length} pruebas instrumentadas fallaron`,
+            dependsOn: task.dependsOn,
+          });
+          continue;
+        }
+
+        addLog('LIFECYCLE', `> Task ${task.id}`);
+        if (flags.info) {
+          addLog('INFO', `${results.length} prueba(s) instrumentada(s) superada(s) (${androidCtx.applicationId}).`);
+        }
+        taskRecords.push({
+          taskId: task.id,
+          name: task.name,
+          module: task.module,
+          group: task.group,
+          outcome: 'EXECUTED',
+          durationMs: Math.max(16, results.reduce((a, b) => a + b.durationMs, 10)),
+          startOffsetMs,
+          cacheKey,
+          reason: `${results.length} prueba(s) instrumentada(s) superada(s)`,
           dependsOn: task.dependsOn,
         });
         continue;
@@ -2857,11 +3418,56 @@ Estado: ${buildFailed ? 'FAILED' : 'SUCCESSFUL'}
     });
   }
 
-  public async exportProjectZip(files: ProjectFile[], projectName: string): Promise<Blob> {
+  public async exportProjectZip(
+    files: ProjectFile[],
+    projectName: string,
+    options?: { includeAndroidCi?: boolean }
+  ): Promise<Blob> {
     const zip = new JSZip();
     const filePaths = new Set(files.map((f) => f.path));
     for (const file of files) {
       zip.file(file.path, file.content);
+    }
+
+    if (options?.includeAndroidCi && !filePaths.has('.github/workflows/build-android-apk.yml')) {
+      zip.file(
+        '.github/workflows/build-android-apk.yml',
+        `name: Compilar APK Debug Android
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout proyecto
+        uses: actions/checkout@v4
+
+      - name: Configurar JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Configurar Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Dar permisos a gradlew
+        run: chmod +x gradlew || true
+
+      - name: Compilar APK Debug real (aapt2 + d8 + apksigner)
+        run: ./gradlew assembleDebug || gradle assembleDebug
+
+      - name: Subir APK instalable
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-debug-apk
+          path: "**/build/outputs/apk/debug/*.apk"
+`
+      );
     }
 
     if (!filePaths.has('gradle/wrapper/gradle-wrapper.properties')) {
@@ -2903,6 +3509,156 @@ if exist "gradle\\wrapper\\gradle-wrapper.jar" (
 `
       );
     }
+
+    return zip.generateAsync({ type: 'blob' });
+  }
+
+  public async exportRemoteCompilerServerZip(): Promise<Blob> {
+    const zip = new JSZip();
+
+    zip.file(
+      'package.json',
+      JSON.stringify(
+        {
+          name: 'gradle-studio-remote-compiler',
+          version: '1.0.0',
+          type: 'module',
+          scripts: { start: 'node server.mjs' },
+          dependencies: { express: '^4.21.2' },
+        },
+        null,
+        2
+      )
+    );
+
+    zip.file(
+      'server.mjs',
+      `import { execFile } from 'child_process';
+import crypto from 'crypto';
+import express from 'express';
+import fs from 'fs/promises';
+import os from 'os';
+import path from 'path';
+import { promisify } from 'util';
+
+const execFileAsync = promisify(execFile);
+const app = express();
+app.use(express.json({ limit: '12mb' }));
+
+const PORT = Number(process.env.PORT) || 8080;
+const AUTH_TOKEN = (process.env.REMOTE_COMPILER_TOKEN || '').trim();
+const ALLOWED_TASKS = new Set(['assembleDebug', 'assembleRelease', 'bundleDebug', 'build', 'jar']);
+
+function checkBearer(req) {
+  if (!AUTH_TOKEN) return true;
+  const header = String(req.headers.authorization || '');
+  const expected = 'Bearer ' + AUTH_TOKEN;
+  if (header.length !== expected.length) return false;
+  return crypto.timingSafeEqual(Buffer.from(header), Buffer.from(expected));
+}
+
+async function collectArtifacts(dir, baseDir, out) {
+  const entries = await fs.readdir(dir, { withFileTypes: true });
+  for (const entry of entries) {
+    const full = path.resolve(dir, entry.name);
+    if (!full.startsWith(baseDir + path.sep)) continue;
+    if (entry.isDirectory()) {
+      await collectArtifacts(full, baseDir, out);
+    } else if (entry.isFile() && (entry.name.endsWith('.apk') || entry.name.endsWith('.aab') || entry.name.endsWith('.jar'))) {
+      const rel = path.relative(baseDir, full).replace(/\\\\/g, '/');
+      if (rel.includes('/build/outputs/') || rel.includes('/build/libs/') || rel.startsWith('build/')) {
+        const buf = await fs.readFile(full);
+        out.push({
+          path: rel,
+          kind: entry.name.endsWith('.apk') ? 'apk' : entry.name.endsWith('.aab') ? 'bundle' : 'jar',
+          sizeBytes: buf.length,
+          binaryBase64: buf.toString('base64'),
+        });
+      }
+    }
+  }
+}
+
+app.post('/compile', async (req, res) => {
+  if (!checkBearer(req)) {
+    return res.status(401).json({ error: 'Token no válido.' });
+  }
+  const { task = 'assembleDebug', files = [] } = req.body || {};
+  if (!ALLOWED_TASKS.has(task) || !Array.isArray(files) || files.length === 0) {
+    return res.status(400).json({ error: 'Solicitud inválida.' });
+  }
+
+  const workDir = await fs.mkdtemp(path.join(os.tmpdir(), 'remote-android-'));
+  try {
+    for (const f of files) {
+      if (!f || typeof f.path !== 'string' || typeof f.content !== 'string') continue;
+      const cleanRel = f.path.replace(/\\\\/g, '/').replace(/^\\/+/, '');
+      if (!cleanRel || cleanRel.split('/').includes('..')) continue;
+      const dest = path.resolve(workDir, cleanRel);
+      if (!dest.startsWith(workDir + path.sep)) continue;
+      await fs.mkdir(path.dirname(dest), { recursive: true });
+      await fs.writeFile(dest, f.content, 'utf8');
+    }
+
+    const { stdout, stderr } = await execFileAsync(
+      'gradle',
+      [task, '--no-daemon', '--console=plain'],
+      { cwd: workDir, timeout: 120000, maxBuffer: 8 * 1024 * 1024 }
+    );
+    const artifacts = [];
+    await collectArtifacts(workDir, workDir, artifacts);
+    res.json({
+      success: true,
+      artifacts,
+      logs: (stdout + '\\n' + stderr).split('\\n').filter(Boolean),
+    });
+  } catch (err) {
+    res.status(422).json({
+      success: false,
+      error: 'Error al compilar en Gradle/Android SDK.',
+      logs: String(err.stderr || err.stdout || err.message || '').split('\\n').filter(Boolean),
+    });
+  } finally {
+    await fs.rm(workDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+app.listen(PORT, '0.0.0.0', () => console.log('Remote Android Compiler listening on', PORT));
+`
+    );
+
+    zip.file(
+      'Dockerfile',
+      `FROM eclipse-temurin:17-jdk-jammy
+ENV ANDROID_SDK_ROOT=/opt/android-sdk
+ENV PATH="$PATH:$ANDROID_SDK_ROOT/cmdline-tools/latest/bin:$ANDROID_SDK_ROOT/platform-tools:/opt/gradle/bin"
+
+RUN apt-get update && apt-get install -y curl unzip nodejs npm && rm -rf /var/lib/apt/lists/*
+RUN curl -sSL https://services.gradle.org/distributions/gradle-8.11.1-bin.zip -o /tmp/gradle.zip && unzip -q /tmp/gradle.zip -d /opt && mv /opt/gradle-8.11.1 /opt/gradle && rm /tmp/gradle.zip
+RUN mkdir -p $ANDROID_SDK_ROOT/cmdline-tools && curl -sSL https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip -o /tmp/tools.zip && unzip -q /tmp/tools.zip -d $ANDROID_SDK_ROOT/cmdline-tools && mv $ANDROID_SDK_ROOT/cmdline-tools/cmdline-tools $ANDROID_SDK_ROOT/cmdline-tools/latest && rm /tmp/tools.zip
+RUN yes | sdkmanager --licenses && sdkmanager "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+
+WORKDIR /app
+COPY package.json server.mjs ./
+RUN npm install --omit=dev
+EXPOSE 8080
+CMD ["npm", "start"]
+`
+    );
+
+    zip.file(
+      'README.md',
+      `# Servidor Compilador Remoto para Gradle Studio
+
+1. Construye y ejecuta con Docker (incluye JDK 17, Gradle 8.11.1 y Android SDK 35):
+   docker build -t gradle-remote-compiler .
+   docker run -p 8080:8080 -e REMOTE_COMPILER_TOKEN="tu_token_seguro" gradle-remote-compiler
+
+2. Configura las variables en Gradle Studio (Settings -> Secrets):
+   REMOTE_COMPILER_URL=https://tu-servidor-compilador.ejemplo.com
+   REMOTE_COMPILER_TOKEN=tu_token_seguro
+`
+    );
 
     return zip.generateAsync({ type: 'blob' });
   }

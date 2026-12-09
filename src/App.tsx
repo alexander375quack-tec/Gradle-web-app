@@ -1,7 +1,8 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import JSZip from 'jszip';
 import { Moon, Play, Sun } from 'lucide-react';
-import { ArtifactsView } from './components/ArtifactsView';
+import { AndroidStudioEmulatorView } from './components/AndroidStudioEmulatorView';
+import { ArtifactsView, RemoteCompilerStatus } from './components/ArtifactsView';
 import { CodeEditorPane } from './components/CodeEditorPane';
 import { DependenciesView } from './components/DependenciesView';
 import { FileExplorerSidebar } from './components/FileExplorerSidebar';
@@ -11,6 +12,7 @@ import { insertDependencyIntoBuildGradle } from './gradle/dslParser';
 import { gradleEngine } from './gradle/engine';
 import { PROJECT_TEMPLATES } from './gradle/templates';
 import {
+  BuildArtifact,
   BuildRunResult,
   DependencyScope,
   FileLanguage,
@@ -18,7 +20,7 @@ import {
   ProjectFile,
 } from './gradle/types';
 
-type WorkspaceView = 'editor' | 'dag' | 'dependencies' | 'artifacts';
+type WorkspaceView = 'editor' | 'dag' | 'dependencies' | 'artifacts' | 'emulator';
 
 function inferLanguage(path: string): FileLanguage {
   if (path.endsWith('.gradle')) return 'gradle';
@@ -51,8 +53,13 @@ export default function App() {
   });
   const [isRunning, setIsRunning] = useState<boolean>(false);
   const [latestRun, setLatestRun] = useState<BuildRunResult | null>(null);
+  const [workspaceArtifacts, setWorkspaceArtifacts] = useState<BuildArtifact[]>([]);
   const [buildHistory, setBuildHistory] = useState<BuildRunResult[]>([]);
   const [cacheCount, setCacheCount] = useState<number>(0);
+  const [remoteStatus, setRemoteStatus] = useState<RemoteCompilerStatus | null>(null);
+  const [isRemoteBuilding, setIsRemoteBuilding] = useState<boolean>(false);
+  const [remoteLogs, setRemoteLogs] = useState<string[]>([]);
+  const [remoteError, setRemoteError] = useState<string | null>(null);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -61,6 +68,15 @@ export default function App() {
   }, [darkMode]);
 
   const parsedProject = useMemo(() => gradleEngine.parseProject(files), [files]);
+  const isAndroidProject = useMemo(
+    () =>
+      parsedProject.modules.some(
+        (m) =>
+          Boolean(m.androidConfig) ||
+          m.plugins.some((p) => p.id.toLowerCase().includes('android'))
+      ) || files.some((f) => f.path.endsWith('src/main/AndroidManifest.xml')),
+    [parsedProject, files]
+  );
   const taskGraph = useMemo(
     () => gradleEngine.buildTaskGraph(parsedProject, files),
     [parsedProject, files]
@@ -105,6 +121,22 @@ export default function App() {
         });
       }
       setLatestRun(result);
+      const reqNames = result.requestedTasks.map((t) =>
+        (t.includes(':') ? t.split(':').pop() ?? t : t).toLowerCase()
+      );
+      const isFullReset =
+        reqNames.some((n) => n === 'clean' || n === 'build' || n === 'assemble' || n === 'assembledebug');
+      if (isFullReset) {
+        setWorkspaceArtifacts(result.artifacts);
+      } else if (result.artifacts.length > 0) {
+        setWorkspaceArtifacts((prev) => {
+          const merged = new Map(prev.map((a) => [a.path, a]));
+          for (const art of result.artifacts) {
+            merged.set(art.path, art);
+          }
+          return [...merged.values()];
+        });
+      }
       setBuildHistory((prev) => [result, ...prev.slice(0, 14)]);
       setCacheCount(gradleEngine.getCacheSize());
     } finally {
@@ -112,9 +144,22 @@ export default function App() {
     }
   };
 
-  // Initial build on mount so artifacts, tests, and cache are immediately populated
+  // Initial build and remote compiler capabilities check on mount
   useEffect(() => {
     void executeGradleCommand('./gradlew build');
+    fetch('/api/remote-compiler/status')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (data && typeof data.mode === 'string') {
+          setRemoteStatus({
+            available: Boolean(data.available),
+            mode: data.mode,
+          });
+        }
+      })
+      .catch(() => {
+        setRemoteStatus({ available: false, mode: 'unconfigured' });
+      });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -133,9 +178,13 @@ export default function App() {
       '';
     setActiveFilePath(preferred);
     setLatestRun(null);
+    setWorkspaceArtifacts([]);
     setBuildHistory([]);
+    setRemoteLogs([]);
+    setRemoteError(null);
     void gradleEngine.executeBuild(cloned, './gradlew build', flags).then((res) => {
       setLatestRun(res);
+      setWorkspaceArtifacts(res.artifacts);
       setBuildHistory([res]);
       setCacheCount(gradleEngine.getCacheSize());
     });
@@ -261,7 +310,10 @@ export default function App() {
         imported[0].path
     );
     setLatestRun(null);
+    setWorkspaceArtifacts([]);
     setBuildHistory([]);
+    setRemoteLogs([]);
+    setRemoteError(null);
     setActiveView('editor');
     void executeGradleCommand('./gradlew build', imported);
   };
@@ -324,6 +376,88 @@ export default function App() {
     URL.revokeObjectURL(url);
   };
 
+  const handleExportAndroidCiZip = async () => {
+    const blob = await gradleEngine.exportProjectZip(
+      files,
+      parsedProject.rootProjectName,
+      { includeAndroidCi: true }
+    );
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${parsedProject.rootProjectName}-android-ci.zip`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleDownloadRemoteServer = async () => {
+    const blob = await gradleEngine.exportRemoteCompilerServerZip();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'gradle-remote-compiler-server.zip';
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleOpenNativeStructure = () => {
+    handleSelectTemplate('android-native-compiler');
+    setActiveView('editor');
+  };
+
+  const handleRunRemoteBuild = async (task: 'assembleDebug' | 'build' | 'jar') => {
+    setIsRemoteBuilding(true);
+    setRemoteError(null);
+    setRemoteLogs([]);
+    try {
+      const resp = await fetch('/api/remote-compiler/build', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          projectName: parsedProject.rootProjectName,
+          task,
+          files: files.map((f) => ({ path: f.path, content: f.content })),
+        }),
+      });
+      const data = (await resp.json().catch(() => ({}))) as {
+        success?: boolean;
+        error?: string;
+        logs?: string[];
+        artifacts?: Array<{
+          path: string;
+          kind: BuildArtifact['kind'];
+          sizeBytes: number;
+          binaryBase64: string;
+        }>;
+      };
+      if (Array.isArray(data.logs)) {
+        setRemoteLogs(data.logs);
+      }
+      if (!resp.ok || !data.success) {
+        setRemoteError(data.error ?? 'No se pudo completar la compilación remota.');
+        return;
+      }
+      if (Array.isArray(data.artifacts) && data.artifacts.length > 0) {
+        const incoming: BuildArtifact[] = data.artifacts.map((art) => ({
+          path: `remote/${art.path}`,
+          kind: art.kind,
+          sizeBytes: art.sizeBytes,
+          binaryBase64: art.binaryBase64,
+          content: `Artefacto compilado remotamente (${art.kind.toUpperCase()})\nRuta: ${art.path}\nTamaño: ${art.sizeBytes} bytes\nListo para descargar e instalar.`,
+        }));
+        setWorkspaceArtifacts((prev) => {
+          const map = new Map(prev.map((p) => [p.path, p]));
+          for (const art of incoming) map.set(art.path, art);
+          return [...map.values()];
+        });
+      }
+    } catch {
+      setRemoteError('Error de red al conectar con /api/remote-compiler/build.');
+    } finally {
+      setIsRemoteBuilding(false);
+    }
+  };
+
   const handleAddDependency = (
     buildFilePath: string,
     scope: DependencyScope,
@@ -350,6 +484,7 @@ export default function App() {
     { id: 'dag', label: 'Tareas y DAG' },
     { id: 'dependencies', label: 'Dependencias' },
     { id: 'artifacts', label: 'Artefactos' },
+    { id: 'emulator', label: 'Android Studio' },
   ];
 
   return (
@@ -529,9 +664,37 @@ export default function App() {
 
           {activeView === 'artifacts' && (
             <ArtifactsView
-              artifacts={latestRun?.artifacts ?? []}
+              artifacts={workspaceArtifacts}
+              isAndroid={isAndroidProject}
               onRunBuild={() => void executeGradleCommand('./gradlew build')}
+              onRunCommand={(cmd) => void executeGradleCommand(cmd)}
+              onOpenEmulator={() => setActiveView('emulator')}
+              onExportAndroidCiZip={() => void handleExportAndroidCiZip()}
+              onOpenNativeStructure={handleOpenNativeStructure}
+              onDownloadRemoteServer={() => void handleDownloadRemoteServer()}
+              onRunRemoteBuild={(t) => void handleRunRemoteBuild(t)}
+              remoteStatus={remoteStatus}
+              isRemoteBuilding={isRemoteBuilding}
+              remoteLogs={remoteLogs}
+              remoteError={remoteError}
               isRunning={isRunning}
+            />
+          )}
+
+          {activeView === 'emulator' && (
+            <AndroidStudioEmulatorView
+              files={files}
+              parsedProject={parsedProject}
+              latestRun={latestRun}
+              isRunning={isRunning}
+              onExecuteCommand={(cmd) => executeGradleCommand(cmd)}
+              onJumpToFile={(path) => {
+                if (files.some((f) => f.path === path)) {
+                  setActiveFilePath(path);
+                  setActiveView('editor');
+                }
+              }}
+              onSwitchToAndroidTemplate={() => handleSelectTemplate('android-app')}
             />
           )}
         </main>
