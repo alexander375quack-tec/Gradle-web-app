@@ -62,8 +62,8 @@ export default function App() {
 
   const parsedProject = useMemo(() => gradleEngine.parseProject(files), [files]);
   const taskGraph = useMemo(
-    () => gradleEngine.buildTaskGraph(parsedProject),
-    [parsedProject]
+    () => gradleEngine.buildTaskGraph(parsedProject, files),
+    [parsedProject, files]
   );
   const dependencyTree = useMemo(
     () => gradleEngine.buildDependencyTree(parsedProject),
@@ -86,11 +86,15 @@ export default function App() {
     return combined;
   }, [parsedProject, latestRun]);
 
-  const executeGradleCommand = async (rawCmd: string) => {
+  const executeGradleCommand = async (
+    rawCmd: string,
+    filesOverride?: ProjectFile[]
+  ) => {
     setIsRunning(true);
     setCommandInput(rawCmd);
+    const targetFiles = filesOverride ?? files;
     try {
-      const result = await gradleEngine.executeBuild(files, rawCmd, flags);
+      const result = await gradleEngine.executeBuild(targetFiles, rawCmd, flags);
       if (result.generatedFiles && result.generatedFiles.length > 0) {
         setFiles((prev) => {
           const map = new Map(prev.map((f) => [f.path, f]));
@@ -173,6 +177,95 @@ export default function App() {
     });
   };
 
+  const normalizeImportedPaths = (rawFiles: ProjectFile[]): ProjectFile[] => {
+    let current = rawFiles.map((f) => ({
+      ...f,
+      path: f.path.replace(/\\/g, '/').replace(/^\/+/, ''),
+    }));
+    if (current.length === 0) return current;
+
+    const hasRootMarker = (list: ProjectFile[]) =>
+      list.some(
+        (f) =>
+          f.path === 'settings.gradle' ||
+          f.path === 'settings.gradle.kts' ||
+          f.path === 'build.gradle' ||
+          f.path === 'build.gradle.kts'
+      );
+
+    for (let depth = 0; depth < 5; depth++) {
+      if (hasRootMarker(current)) break;
+      const firstSegments = new Set(
+        current
+          .map((f) => f.path.split('/'))
+          .filter((parts) => parts.length > 1)
+          .map((parts) => parts[0])
+      );
+      const allInSameFolder =
+        firstSegments.size === 1 && current.every((f) => f.path.includes('/'));
+      if (!allInSameFolder) break;
+
+      const firstSeg = [...firstSegments][0];
+      if (['src', 'app', 'test', 'gradle'].includes(firstSeg.toLowerCase())) {
+        break;
+      }
+      const prefix = `${firstSeg}/`;
+      current = current.map((f) => ({
+        ...f,
+        path: f.path.slice(prefix.length),
+      }));
+    }
+
+    return current;
+  };
+
+  const shouldSkipImportedPath = (rawPath: string): boolean => {
+    const path = rawPath.replace(/\\/g, '/').replace(/^\/+/, '');
+    if (!path) return true;
+    const segments = path.split('/');
+    const fileName = segments[segments.length - 1] ?? '';
+    if (
+      fileName === '.DS_Store' ||
+      fileName === 'Thumbs.db' ||
+      fileName.startsWith('._')
+    ) {
+      return true;
+    }
+    if (
+      segments.includes('__MACOSX') ||
+      segments.includes('build') ||
+      segments.includes('.git') ||
+      segments.includes('.gradle') ||
+      segments.includes('.idea') ||
+      segments.includes('.vscode') ||
+      segments.includes('node_modules') ||
+      segments.includes('out') ||
+      segments.includes('target')
+    ) {
+      return true;
+    }
+    return /\.(jar|aar|apk|aab|class|dex|keystore|jks|png|jpe?g|gif|webp|ico|svg|pdf|zip|tar|gz|7z|exe|bin|so|dll|dylib|woff2?|ttf|otf|mp3|mp4|wav|ogg)$/i.test(
+      path
+    );
+  };
+
+  const applyImportedProject = (importedRaw: ProjectFile[]) => {
+    const imported = normalizeImportedPaths(importedRaw);
+    if (imported.length === 0) return;
+    gradleEngine.clearCache();
+    setCacheCount(0);
+    setFiles(imported);
+    setActiveFilePath(
+      imported.find((f) => f.path.endsWith('build.gradle.kts'))?.path ??
+        imported.find((f) => f.path.endsWith('build.gradle'))?.path ??
+        imported[0].path
+    );
+    setLatestRun(null);
+    setBuildHistory([]);
+    setActiveView('editor');
+    void executeGradleCommand('./gradlew build', imported);
+  };
+
   const handleImportZip = async (zipFile: File) => {
     try {
       const zip = await JSZip.loadAsync(zipFile);
@@ -180,34 +273,42 @@ export default function App() {
       const entries = Object.values(zip.files);
       for (const entry of entries) {
         if (entry.dir) continue;
-        if (
-          entry.name.includes('/build/') ||
-          entry.name.startsWith('build/') ||
-          entry.name.includes('.git/') ||
-          entry.name.endsWith('.jar') ||
-          entry.name.endsWith('.png')
-        ) {
-          continue;
-        }
-        const content = await entry.async('string');
+        const cleanPath = entry.name.replace(/\\/g, '/').replace(/^\/+/, '');
+        if (shouldSkipImportedPath(cleanPath)) continue;
+        const content = (await entry.async('string')).replace(/\r\n?/g, '\n');
+        if (content.includes('\u0000')) continue;
         imported.push({
-          path: entry.name.replace(/^\/+/, ''),
+          path: cleanPath,
           content,
-          language: inferLanguage(entry.name),
+          language: inferLanguage(cleanPath),
         });
       }
-      if (imported.length > 0) {
-        gradleEngine.clearCache();
-        setCacheCount(0);
-        setFiles(imported);
-        setActiveFilePath(
-          imported.find((f) => f.path.includes('build.gradle'))?.path ?? imported[0].path
-        );
-        setLatestRun(null);
-      }
+      applyImportedProject(imported);
     } catch {
-      // Ignore malformed zip silently or surface in console
+      // Ignore malformed zip
     }
+  };
+
+  const handleImportFolder = async (fileList: FileList) => {
+    const imported: ProjectFile[] = [];
+    for (const file of Array.from(fileList)) {
+      const relPath = (file.webkitRelativePath || file.name)
+        .replace(/\\/g, '/')
+        .replace(/^\/+/, '');
+      if (shouldSkipImportedPath(relPath)) continue;
+      try {
+        const content = (await file.text()).replace(/\r\n?/g, '\n');
+        if (content.includes('\u0000')) continue;
+        imported.push({
+          path: relPath,
+          content,
+          language: inferLanguage(relPath),
+        });
+      } catch {
+        // Skip unreadable binary entries
+      }
+    }
+    applyImportedProject(imported);
   };
 
   const handleExportZip = async () => {
@@ -364,6 +465,7 @@ export default function App() {
           onCreateFile={handleCreateFile}
           onDeleteFile={handleDeleteFile}
           onImportZip={handleImportZip}
+          onImportFolder={handleImportFolder}
           onExportZip={handleExportZip}
           tasks={taskGraph}
           onRunTask={(taskId) => void executeGradleCommand(`./gradlew ${taskId}`)}

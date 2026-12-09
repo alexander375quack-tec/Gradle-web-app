@@ -15,21 +15,34 @@ const STANDARD_IMPORT_PREFIXES = [
   'java.net.',
   'java.nio.',
   'java.text.',
+  'java.sql.',
+  'java.security.',
+  'java.beans.',
+  'java.awt.',
   'javax.crypto.',
   'javax.net.',
+  'javax.swing.',
+  'javax.xml.',
+  'javax.annotation.',
+  'jakarta.',
+  'org.w3c.',
+  'org.xml.',
+  'android.',
+  'dalvik.',
   'kotlin.',
-  'kotlinx.coroutines.',
+  'kotlinx.',
 ];
 
 const PACKAGE_TO_DEPENDENCY_HINTS: Array<{ importPrefix: string; depMatchers: string[] }> = [
-  { importPrefix: 'org.junit.jupiter', depMatchers: ['junit-jupiter', 'spring-boot-starter-test'] },
+  { importPrefix: 'org.junit.jupiter', depMatchers: ['junit-jupiter', 'spring-boot-starter-test', 'junit'] },
   { importPrefix: 'org.junit.', depMatchers: ['junit', 'junit-jupiter'] },
   { importPrefix: 'com.google.gson', depMatchers: ['gson'] },
   { importPrefix: 'com.fasterxml.jackson', depMatchers: ['jackson'] },
-  { importPrefix: 'org.slf4j', depMatchers: ['slf4j', 'spring-boot-starter'] },
+  { importPrefix: 'org.slf4j', depMatchers: ['slf4j', 'spring-boot-starter', 'logback'] },
   { importPrefix: 'com.google.common', depMatchers: ['guava'] },
   { importPrefix: 'org.springframework', depMatchers: ['spring-boot', 'spring-'] },
-  { importPrefix: 'androidx.', depMatchers: ['androidx.'] },
+  { importPrefix: 'androidx.', depMatchers: ['androidx.', 'core-ktx', 'appcompat', 'material', 'compose'] },
+  { importPrefix: 'com.google.android.material', depMatchers: ['material'] },
   { importPrefix: 'okhttp3', depMatchers: ['okhttp'] },
   { importPrefix: 'retrofit2', depMatchers: ['retrofit'] },
   { importPrefix: 'org.apache.commons', depMatchers: ['commons-'] },
@@ -46,9 +59,17 @@ function isImportSatisfied(
     return true;
   }
 
-  // Same-project / cross-module class
+  // Android generated classes (`R`, `BuildConfig`)
+  if (importTarget.endsWith('.R') || importTarget.endsWith('.BuildConfig')) {
+    return true;
+  }
+
+  // Same-project / cross-module class or nested class (`pkg.Outer.Inner`)
   if (knownFqcns.has(importTarget)) {
     return true;
+  }
+  for (const fqcn of knownFqcns) {
+    if (importTarget.startsWith(`${fqcn}.`)) return true;
   }
   if (importTarget.endsWith('.*')) {
     const pkgPrefix = importTarget.slice(0, -1);
@@ -61,6 +82,11 @@ function isImportSatisfied(
     isTestSource ? true : d.scope !== 'testImplementation' && d.scope !== 'testRuntimeOnly'
   );
 
+  // If dependencies contain catalog/local jars, allow imports smoothly
+  if (activeDeps.some((d) => d.version === 'catalog' || d.version === 'local')) {
+    return true;
+  }
+
   for (const hint of PACKAGE_TO_DEPENDENCY_HINTS) {
     if (importTarget.startsWith(hint.importPrefix)) {
       return activeDeps.some((dep) => {
@@ -70,7 +96,6 @@ function isImportSatisfied(
     }
   }
 
-  // Generic match: if dependency group shares first 2 segments with import
   const parts = importTarget.split('.');
   if (parts.length >= 2) {
     const groupPrefix = `${parts[0]}.${parts[1]}`.toLowerCase();
@@ -84,12 +109,21 @@ function findMatchingBrace(source: string, openIdx: number): number {
   let depth = 0;
   let inSingle = false;
   let inDouble = false;
+  let inTriple = false;
   for (let i = openIdx; i < source.length; i++) {
     const ch = source[i];
-    if (ch === '\\') {
+    const next = source[i + 1] ?? '';
+    const next2 = source[i + 2] ?? '';
+    if (ch === '\\' && (inSingle || inDouble)) {
       i++;
       continue;
     }
+    if (!inSingle && !inDouble && ch === '"' && next === '"' && next2 === '"') {
+      inTriple = !inTriple;
+      i += 2;
+      continue;
+    }
+    if (inTriple) continue;
     if (ch === "'" && !inDouble) inSingle = !inSingle;
     else if (ch === '"' && !inSingle) inDouble = !inDouble;
     else if (!inSingle && !inDouble) {
@@ -108,9 +142,11 @@ function validateSourceSyntax(
   isKotlin: boolean
 ): Diagnostic[] {
   const diagnostics: Diagnostic[] = [];
-  const lines = file.content.split('\n');
+  const normalizedContent = file.content.replace(/\r\n/g, '\n');
+  const lines = normalizedContent.split('\n');
   const stack: Array<{ char: string; line: number; col: number }> = [];
   let inBlockComment = false;
+  let inTripleQuote = false;
 
   for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
     const line = lines[lineIdx];
@@ -121,6 +157,7 @@ function validateSourceSyntax(
     for (let colIdx = 0; colIdx < line.length; colIdx++) {
       const ch = line[colIdx];
       const next = line[colIdx + 1] ?? '';
+      const next2 = line[colIdx + 2] ?? '';
 
       if (inBlockComment) {
         if (ch === '*' && next === '/') {
@@ -131,7 +168,7 @@ function validateSourceSyntax(
       }
       if (inLineComment) continue;
 
-      if (!inString && !inChar) {
+      if (!inString && !inChar && !inTripleQuote) {
         if (ch === '/' && next === '/') {
           inLineComment = true;
           continue;
@@ -141,6 +178,17 @@ function validateSourceSyntax(
           colIdx++;
           continue;
         }
+        if (ch === '"' && next === '"' && next2 === '"') {
+          inTripleQuote = true;
+          colIdx += 2;
+          continue;
+        }
+      } else if (inTripleQuote) {
+        if (ch === '"' && next === '"' && next2 === '"') {
+          inTripleQuote = false;
+          colIdx += 2;
+        }
+        continue;
       }
 
       if (ch === '\\' && (inString || inChar)) {
@@ -189,10 +237,25 @@ function validateSourceSyntax(
       return diagnostics;
     }
 
-    // Semicolon check for Java statements
-    if (!isKotlin && !inBlockComment) {
+    // Semicolon check for single-line Java statements (skipping multi-line expressions, open parens/brackets, annotations, switch cases)
+    if (!isKotlin && !inBlockComment && !inTripleQuote) {
+      const insideParenOrBracket = stack.some((s) => s.char === '(' || s.char === '[');
       const codeOnly = line.replace(/\/\/.*$/, '').trim();
+      const nextCodeLine = (lines[lineIdx + 1] ?? '').replace(/\/\/.*$/, '').trim();
+      const continuesNextLine =
+        nextCodeLine.startsWith('.') ||
+        nextCodeLine.startsWith('?') ||
+        nextCodeLine.startsWith(':') ||
+        nextCodeLine.startsWith('+') ||
+        nextCodeLine.startsWith('&&') ||
+        nextCodeLine.startsWith('||') ||
+        nextCodeLine.startsWith('{') ||
+        nextCodeLine.startsWith('extends') ||
+        nextCodeLine.startsWith('implements');
+
       if (
+        !insideParenOrBracket &&
+        !continuesNextLine &&
         codeOnly.length > 0 &&
         !codeOnly.startsWith('@') &&
         !codeOnly.startsWith('*') &&
@@ -200,13 +263,17 @@ function validateSourceSyntax(
         !codeOnly.endsWith('{') &&
         !codeOnly.endsWith('}') &&
         !codeOnly.endsWith(';') &&
+        !codeOnly.endsWith(':') &&
         !codeOnly.endsWith('+') &&
+        !codeOnly.endsWith('-') &&
         !codeOnly.endsWith(',') &&
         !codeOnly.endsWith('(') &&
         !codeOnly.endsWith('&&') &&
         !codeOnly.endsWith('||') &&
-        !/^(if|else|for|while|switch|try|catch|finally)\b/.test(codeOnly) &&
-        !/^(public|private|protected|class|interface|enum|record)\b/.test(codeOnly)
+        !codeOnly.endsWith('?') &&
+        !codeOnly.endsWith('->') &&
+        !/^(if|else|for|while|switch|try|catch|finally|case|default)\b/.test(codeOnly) &&
+        !/^(public|private|protected|abstract|final|sealed|static|class|interface|enum|record)\b/.test(codeOnly)
       ) {
         diagnostics.push({
           severity: 'error',
@@ -241,7 +308,7 @@ function parseMethodsFromClassBody(
 ): CompiledClassInfo['methods'] {
   const methods: CompiledClassInfo['methods'] = [];
   const regex = isKotlin
-    ? /((?:@\w+(?:\([^)]*\))?\s*)*)(?:override\s+|private\s+|public\s+)?fun\s+([a-zA-Z_]\w*)\s*\(([^)]*)\)(?:\s*:\s*([a-zA-Z_][\w<>?]*))?\s*\{/g
+    ? /((?:@\w+(?:\([^)]*\))?\s*)*)(?:override\s+|private\s+|public\s+|internal\s+|suspend\s+)*fun\s+([a-zA-Z_]\w*)\s*\(([^)]*)\)(?:\s*:\s*([a-zA-Z_][\w<>?]*))?\s*\{/g
     : /((?:@\w+(?:\([^)]*\))?\s*)*)(?:public|private|protected)?\s*(static\s+)?([a-zA-Z_][\w<>[\]]*)\s+([a-zA-Z_]\w*)\s*\(([^)]*)\)\s*(?:throws\s+[\w,\s]+)?\{/g;
 
   let match: RegExpExecArray | null;
@@ -336,10 +403,12 @@ export function compileSources(
     const packageName = pkgMatch?.[1] ?? '';
 
     const classDeclMatch = file.content.match(
-      /(?:public\s+|internal\s+|data\s+|sealed\s+|open\s+|abstract\s+)*(?:class|interface|enum|record|object)\s+([A-Za-z_]\w*)\s*(?:\([^)]*\))?(?:\s*(?:extends|implements|:)[^{]+)?\{/
+      /(?:public\s+|internal\s+|private\s+|data\s+|sealed\s+|open\s+|abstract\s+|annotation\s+|value\s+|enum\s+)*(?:class|interface|enum|record|object)\s+([A-Za-z_]\w*)/
     );
 
-    if (!classDeclMatch) {
+    const hasTopLevelKotlinFun = isKotlin && /\bfun\s+[a-zA-Z_]\w*\s*\(/.test(file.content);
+
+    if (!classDeclMatch && !hasTopLevelKotlinFun) {
       diagnostics.push({
         severity: 'error',
         file: file.path,
@@ -351,10 +420,12 @@ export function compileSources(
       continue;
     }
 
-    const className = classDeclMatch[1];
+    const fallbackFileClass =
+      (file.path.split('/').pop()?.replace(/\.(kt|java)$/, '') || 'File') + 'Kt';
+    const className = classDeclMatch ? classDeclMatch[1] : fallbackFileClass;
 
     // Check imports
-    const lines = file.content.split('\n');
+    const lines = file.content.replace(/\r\n/g, '\n').split('\n');
     lines.forEach((line, idx) => {
       const trimmed = line.trim();
       const impMatch = trimmed.match(/^import\s+(?:static\s+)?([a-zA-Z_][\w.*]*)\s*;?$/);
@@ -373,13 +444,17 @@ export function compileSources(
       }
     });
 
-    const openBraceIdx =
-      (classDeclMatch.index ?? 0) + classDeclMatch[0].length - 1;
-    const closeBraceIdx = findMatchingBrace(file.content, openBraceIdx);
-    const body =
-      closeBraceIdx > openBraceIdx
-        ? file.content.slice(openBraceIdx + 1, closeBraceIdx)
-        : '';
+    let body = file.content;
+    if (classDeclMatch) {
+      const afterDeclIdx = (classDeclMatch.index ?? 0) + classDeclMatch[0].length;
+      const braceIdx = file.content.indexOf('{', afterDeclIdx);
+      if (braceIdx !== -1) {
+        const closeBraceIdx = findMatchingBrace(file.content, braceIdx);
+        if (closeBraceIdx > braceIdx) {
+          body = file.content.slice(braceIdx + 1, closeBraceIdx);
+        }
+      }
+    }
 
     const methods = parseMethodsFromClassBody(body, isKotlin);
 

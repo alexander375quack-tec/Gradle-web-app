@@ -71,9 +71,39 @@ export const GradleConsolePane: React.FC<GradleConsolePaneProps> = ({
   const flagOptions: Array<{ key: keyof GradleCliFlags; label: string }> = [
     { key: 'buildCache', label: '--build-cache' },
     { key: 'rerunTasks', label: '--rerun-tasks' },
+    { key: 'dryRun', label: '--dry-run' },
     { key: 'info', label: '--info' },
     { key: 'parallel', label: '--parallel' },
     { key: 'offline', label: '--offline' },
+  ];
+
+  const subcommandPresets = [
+    { label: 'Subcomandos Gradle...', value: '' },
+    { label: './gradlew build', value: './gradlew build' },
+    { label: './gradlew clean build', value: './gradlew clean build' },
+    { label: './gradlew build -x test', value: './gradlew build -x test' },
+    { label: './gradlew test --info', value: './gradlew test --info' },
+    { label: './gradlew run', value: './gradlew run' },
+    { label: './gradlew jar', value: './gradlew jar' },
+    { label: './gradlew distZip', value: './gradlew distZip' },
+    { label: './gradlew javadoc', value: './gradlew javadoc' },
+    { label: './gradlew checkstyleMain', value: './gradlew checkstyleMain' },
+    { label: './gradlew jacocoTestReport', value: './gradlew jacocoTestReport' },
+    { label: './gradlew publishToMavenLocal', value: './gradlew publishToMavenLocal' },
+    { label: './gradlew tasks --all', value: './gradlew tasks --all' },
+    { label: './gradlew projects', value: './gradlew projects' },
+    { label: './gradlew properties', value: './gradlew properties' },
+    { label: './gradlew dependencies', value: './gradlew dependencies' },
+    { label: './gradlew dependencyInsight --dependency junit', value: './gradlew dependencyInsight --dependency junit' },
+    { label: './gradlew buildEnvironment', value: './gradlew buildEnvironment' },
+    { label: './gradlew outgoingVariants', value: './gradlew outgoingVariants' },
+    { label: './gradlew components', value: './gradlew components' },
+    { label: './gradlew help --task build', value: './gradlew help --task build' },
+    { label: './gradlew wrapper --gradle-version 8.11.1', value: './gradlew wrapper --gradle-version 8.11.1' },
+    { label: './gradlew --version', value: './gradlew --version' },
+    { label: './gradlew --status', value: './gradlew --status' },
+    { label: './gradlew --stop', value: './gradlew --stop' },
+    { label: './gradlew --help', value: './gradlew --help' },
   ];
 
   const errorCount =
@@ -85,7 +115,7 @@ export const GradleConsolePane: React.FC<GradleConsolePaneProps> = ({
   return (
     <section
       aria-label="Consola y resultados de compilación Gradle"
-      className="h-[290px] shrink-0 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 flex flex-col"
+      className="h-[300px] shrink-0 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 flex flex-col"
     >
       {/* Console Tab Bar + Build Flags */}
       <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2 border-b border-slate-200 dark:border-slate-800">
@@ -164,10 +194,10 @@ export const GradleConsolePane: React.FC<GradleConsolePaneProps> = ({
         </div>
       </div>
 
-      {/* CLI Input Bar */}
+      {/* CLI Input Bar + Quick Subcommand Selector */}
       <form
         onSubmit={handleSubmit}
-        className="flex items-center gap-2 px-4 py-2 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950"
+        className="flex flex-wrap items-center gap-2 px-4 py-2 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950"
       >
         <Terminal className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" aria-hidden="true" />
         <input
@@ -177,8 +207,24 @@ export const GradleConsolePane: React.FC<GradleConsolePaneProps> = ({
           onKeyDown={handleKeyDown}
           placeholder="./gradlew build --info"
           aria-label="Comando Gradle CLI"
-          className="flex-1 bg-transparent font-mono text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none"
+          className="flex-1 min-w-[200px] bg-transparent font-mono text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none"
         />
+        <select
+          value=""
+          aria-label="Seleccionar subcomando Gradle"
+          onChange={(e) => {
+            if (e.target.value) {
+              onExecuteCommand(e.target.value);
+            }
+          }}
+          className="px-2.5 py-1.5 text-xs font-mono rounded-md border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-slate-700 dark:text-slate-200 focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600"
+        >
+          {subcommandPresets.map((preset) => (
+            <option key={preset.label} value={preset.value}>
+              {preset.label}
+            </option>
+          ))}
+        </select>
         {latestRun && (
           <span
             className={`text-xs font-medium tabular-nums whitespace-nowrap flex items-center gap-1 ${

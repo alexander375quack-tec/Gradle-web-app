@@ -51,7 +51,68 @@ export class GradleBuildEngine {
     return parseGradleProject(files);
   }
 
-  public buildTaskGraph(parsed: ParsedGradleProject): GradleTaskNode[] {
+  private findModuleMainSources(
+    files: ProjectFile[],
+    mod: ParsedModule,
+    includeKotlin: boolean
+  ): ProjectFile[] {
+    const matchesExt = (p: string) =>
+      includeKotlin ? p.endsWith('.kt') || p.endsWith('.java') : p.endsWith('.java');
+
+    const stdPrefix = `${mod.dirPrefix}src/main/`;
+    const std = files.filter((f) => f.path.startsWith(stdPrefix) && matchesExt(f.path));
+    if (std.length > 0) return std;
+
+    const srcPrefix = `${mod.dirPrefix}src/`;
+    const testPrefix = `${mod.dirPrefix}src/test/`;
+    const androidTestPrefix = `${mod.dirPrefix}src/androidTest/`;
+    const plainSrc = files.filter(
+      (f) =>
+        f.path.startsWith(srcPrefix) &&
+        !f.path.startsWith(testPrefix) &&
+        !f.path.startsWith(androidTestPrefix) &&
+        matchesExt(f.path)
+    );
+    if (plainSrc.length > 0) return plainSrc;
+
+    return files.filter(
+      (f) =>
+        f.path.startsWith(mod.dirPrefix) &&
+        !f.path.startsWith(testPrefix) &&
+        !f.path.startsWith(androidTestPrefix) &&
+        !f.path.startsWith(`${mod.dirPrefix}test/`) &&
+        !f.path.startsWith(`${mod.dirPrefix}build/`) &&
+        !f.path.includes('/build/') &&
+        matchesExt(f.path)
+    );
+  }
+
+  private findModuleTestSources(files: ProjectFile[], mod: ParsedModule): ProjectFile[] {
+    const matchesTestExt = (p: string) => p.endsWith('.java') || p.endsWith('.kt');
+    const prefixes = [
+      `${mod.dirPrefix}src/test/`,
+      `${mod.dirPrefix}src/androidTest/`,
+      `${mod.dirPrefix}test/`,
+    ];
+    return files.filter(
+      (f) => prefixes.some((pre) => f.path.startsWith(pre)) && matchesTestExt(f.path)
+    );
+  }
+
+  private mergeCompiledClasses(
+    existing: CompiledClassInfo[],
+    incoming: CompiledClassInfo[]
+  ): CompiledClassInfo[] {
+    const map = new Map<string, CompiledClassInfo>();
+    for (const c of existing) map.set(c.fqcn, c);
+    for (const c of incoming) map.set(c.fqcn, c);
+    return [...map.values()];
+  }
+
+  public buildTaskGraph(
+    parsed: ParsedGradleProject,
+    files?: ProjectFile[]
+  ): GradleTaskNode[] {
     const nodes: GradleTaskNode[] = [];
     const targetModules =
       parsed.modules.filter((m) => m.modulePath !== '').length > 0
@@ -67,10 +128,13 @@ export class GradleBuildEngine {
     for (const mod of targetModules) {
       const prefix = mod.modulePath ? `${mod.modulePath}:` : ':';
       const isAndroid = Boolean(
-        mod.androidConfig || mod.plugins.some((p) => p.id.includes('com.android'))
+        mod.androidConfig || mod.plugins.some((p) => p.id.includes('android'))
       );
+      const hasKotlinFiles = files
+        ? files.some((f) => f.path.startsWith(mod.dirPrefix) && f.path.endsWith('.kt'))
+        : false;
       const isKotlin =
-        isAndroid || mod.plugins.some((p) => p.id.includes('kotlin'));
+        isAndroid || hasKotlinFiles || mod.plugins.some((p) => p.id.includes('kotlin'));
       const isApp =
         Boolean(mod.mainClass) ||
         mod.plugins.some((p) => p.id === 'application' || p.id.includes('spring.boot'));
@@ -196,16 +260,320 @@ export class GradleBuildEngine {
 
       if (isAndroid) {
         addNode({
+          id: `${prefix}preBuild`,
+          name: 'preBuild',
+          module: mod.modulePath,
+          group: 'Android',
+          description: 'Prepara dependencias y configuraciones previas de Android.',
+          dependsOn: [],
+          inputs: [],
+          outputs: [],
+        });
+        addNode({
+          id: `${prefix}mergeDebugResources`,
+          name: 'mergeDebugResources',
+          module: mod.modulePath,
+          group: 'Android',
+          description: 'Fusiona recursos XML y drawables para variante Debug.',
+          dependsOn: [`${prefix}preBuild`],
+          inputs: [`${mod.dirPrefix}src/main/res`],
+          outputs: [`${mod.dirPrefix}build/intermediates/merged_res/debug/`],
+        });
+        addNode({
+          id: `${prefix}processDebugManifest`,
+          name: 'processDebugManifest',
+          module: mod.modulePath,
+          group: 'Android',
+          description: 'Procesa y valida AndroidManifest.xml.',
+          dependsOn: [`${prefix}preBuild`],
+          inputs: [`${mod.dirPrefix}src/main/AndroidManifest.xml`],
+          outputs: [`${mod.dirPrefix}build/intermediates/merged_manifest/debug/AndroidManifest.xml`],
+        });
+        addNode({
+          id: `${prefix}compileDebugKotlin`,
+          name: 'compileDebugKotlin',
+          module: mod.modulePath,
+          group: 'Android',
+          description: 'Compila fuentes Kotlin para la variante Debug de Android.',
+          dependsOn: [`${prefix}compileKotlin`],
+          inputs: [`${mod.dirPrefix}src/main/java`],
+          outputs: [`${mod.dirPrefix}build/tmp/kotlin-classes/debug/`],
+        });
+        addNode({
           id: `${prefix}assembleDebug`,
           name: 'assembleDebug',
           module: mod.modulePath,
-          group: 'Build',
+          group: 'Android',
           description: 'Genera el paquete APK Debug de Android.',
-          dependsOn: [`${prefix}classes`],
+          dependsOn: [`${prefix}classes`, `${prefix}processDebugManifest`, `${prefix}mergeDebugResources`],
           inputs: [`${mod.dirPrefix}src/main/AndroidManifest.xml`],
           outputs: [`${mod.dirPrefix}build/outputs/apk/debug/app-debug.apk`],
         });
+        addNode({
+          id: `${prefix}assembleRelease`,
+          name: 'assembleRelease',
+          module: mod.modulePath,
+          group: 'Android',
+          description: 'Genera el paquete APK Release firmado/optimizado.',
+          dependsOn: [`${prefix}classes`, `${prefix}processDebugManifest`],
+          inputs: [`${mod.dirPrefix}src/main/AndroidManifest.xml`],
+          outputs: [`${mod.dirPrefix}build/outputs/apk/release/app-release.apk`],
+        });
+        addNode({
+          id: `${prefix}bundleDebug`,
+          name: 'bundleDebug',
+          module: mod.modulePath,
+          group: 'Android',
+          description: 'Genera Android App Bundle (.aab) Debug.',
+          dependsOn: [`${prefix}classes`, `${prefix}processDebugManifest`],
+          inputs: [`${mod.dirPrefix}src/main/AndroidManifest.xml`],
+          outputs: [`${mod.dirPrefix}build/outputs/bundle/debug/app-debug.aab`],
+        });
+        addNode({
+          id: `${prefix}bundleRelease`,
+          name: 'bundleRelease',
+          module: mod.modulePath,
+          group: 'Android',
+          description: 'Genera Android App Bundle (.aab) Release para Google Play.',
+          dependsOn: [`${prefix}classes`, `${prefix}processDebugManifest`],
+          inputs: [`${mod.dirPrefix}src/main/AndroidManifest.xml`],
+          outputs: [`${mod.dirPrefix}build/outputs/bundle/release/app-release.aab`],
+        });
+        addNode({
+          id: `${prefix}testDebugUnitTest`,
+          name: 'testDebugUnitTest',
+          module: mod.modulePath,
+          group: 'Android',
+          description: 'Ejecuta pruebas unitarias locales de la variante Debug.',
+          dependsOn: [`${prefix}test`],
+          inputs: [`${mod.dirPrefix}src/test`],
+          outputs: [`${mod.dirPrefix}build/reports/tests/testDebugUnitTest/`],
+        });
+        addNode({
+          id: `${prefix}lintDebug`,
+          name: 'lintDebug',
+          module: mod.modulePath,
+          group: 'Android',
+          description: 'Ejecuta análisis estático Android Lint en la variante Debug.',
+          dependsOn: [`${prefix}classes`],
+          inputs: [`${mod.dirPrefix}src/main`],
+          outputs: [`${mod.dirPrefix}build/reports/lint-results-debug.txt`],
+        });
+        addNode({
+          id: `${prefix}connectedCheck`,
+          name: 'connectedCheck',
+          module: mod.modulePath,
+          group: 'Android',
+          description: 'Verifica pruebas instrumentadas (simulado sin emulador ADB).',
+          dependsOn: [`${prefix}testDebugUnitTest`],
+          inputs: [],
+          outputs: [],
+        });
       }
+
+      addNode({
+        id: `${prefix}processTestResources`,
+        name: 'processTestResources',
+        module: mod.modulePath,
+        group: 'Verification',
+        description: 'Procesa los recursos en src/test/resources.',
+        dependsOn: [],
+        inputs: [`${mod.dirPrefix}src/test/resources`],
+        outputs: [`${mod.dirPrefix}build/resources/test/`],
+      });
+
+      addNode({
+        id: `${prefix}checkstyleMain`,
+        name: 'checkstyleMain',
+        module: mod.modulePath,
+        group: 'Verification',
+        description: 'Analiza estilo y convenciones de código en src/main.',
+        dependsOn: [`${prefix}classes`],
+        inputs: [`${mod.dirPrefix}src/main`],
+        outputs: [`${mod.dirPrefix}build/reports/checkstyle/main.txt`],
+      });
+
+      addNode({
+        id: `${prefix}checkstyleTest`,
+        name: 'checkstyleTest',
+        module: mod.modulePath,
+        group: 'Verification',
+        description: 'Analiza estilo de código en src/test.',
+        dependsOn: [`${prefix}testClasses`],
+        inputs: [`${mod.dirPrefix}src/test`],
+        outputs: [`${mod.dirPrefix}build/reports/checkstyle/test.txt`],
+      });
+
+      addNode({
+        id: `${prefix}jacocoTestReport`,
+        name: 'jacocoTestReport',
+        module: mod.modulePath,
+        group: 'Verification',
+        description: 'Genera el informe de cobertura de pruebas JaCoCo.',
+        dependsOn: [`${prefix}test`],
+        inputs: [`${mod.dirPrefix}build/reports/tests/`],
+        outputs: [`${mod.dirPrefix}build/reports/jacoco/test/jacocoTestReport.xml`],
+      });
+
+      const isSpringBoot = mod.plugins.some((p) => p.id.includes('spring.boot'));
+      if (isSpringBoot) {
+        addNode({
+          id: `${prefix}bootJar`,
+          name: 'bootJar',
+          module: mod.modulePath,
+          group: 'Build',
+          description: 'Empaqueta un executable fat-JAR de Spring Boot.',
+          dependsOn: [`${prefix}classes`],
+          inputs: [`${mod.dirPrefix}build/classes/`],
+          outputs: [`${mod.dirPrefix}build/libs/`],
+        });
+        addNode({
+          id: `${prefix}bootRun`,
+          name: 'bootRun',
+          module: mod.modulePath,
+          group: 'Application',
+          description: 'Arranca la aplicación Spring Boot.',
+          dependsOn: [`${prefix}classes`],
+          inputs: [],
+          outputs: [],
+        });
+      }
+
+      addNode({
+        id: `${prefix}war`,
+        name: 'war',
+        module: mod.modulePath,
+        group: 'Build',
+        description: 'Empaqueta un archivo web WAR con WEB-INF.',
+        dependsOn: [`${prefix}classes`],
+        inputs: [`${mod.dirPrefix}build/classes/`],
+        outputs: [`${mod.dirPrefix}build/libs/`],
+      });
+
+      addNode({
+        id: `${prefix}javadoc`,
+        name: 'javadoc',
+        module: mod.modulePath,
+        group: 'Documentation',
+        description: 'Genera documentación HTML Javadoc para las clases principales.',
+        dependsOn: [`${prefix}classes`],
+        inputs: [`${mod.dirPrefix}src/main`],
+        outputs: [`${mod.dirPrefix}build/docs/javadoc/index.html`],
+      });
+
+      addNode({
+        id: `${prefix}sourcesJar`,
+        name: 'sourcesJar',
+        module: mod.modulePath,
+        group: 'Build',
+        description: 'Empaqueta el código fuente en un archivo -sources.jar.',
+        dependsOn: [],
+        inputs: [`${mod.dirPrefix}src/main`],
+        outputs: [`${mod.dirPrefix}build/libs/`],
+      });
+
+      addNode({
+        id: `${prefix}javadocJar`,
+        name: 'javadocJar',
+        module: mod.modulePath,
+        group: 'Documentation',
+        description: 'Empaqueta la documentación Javadoc en un archivo -javadoc.jar.',
+        dependsOn: [`${prefix}javadoc`],
+        inputs: [`${mod.dirPrefix}build/docs/javadoc/`],
+        outputs: [`${mod.dirPrefix}build/libs/`],
+      });
+
+      addNode({
+        id: `${prefix}startScripts`,
+        name: 'startScripts',
+        module: mod.modulePath,
+        group: 'Distribution',
+        description: 'Genera scripts ejecutables Unix y Windows para la aplicación.',
+        dependsOn: [`${prefix}jar`],
+        inputs: [`${mod.dirPrefix}build/libs/`],
+        outputs: [`${mod.dirPrefix}build/scripts/`],
+      });
+
+      addNode({
+        id: `${prefix}distZip`,
+        name: 'distZip',
+        module: mod.modulePath,
+        group: 'Distribution',
+        description: 'Empaqueta la distribución completa con scripts y JARs en ZIP.',
+        dependsOn: [`${prefix}jar`, `${prefix}startScripts`],
+        inputs: [`${mod.dirPrefix}build/libs/`],
+        outputs: [`${mod.dirPrefix}build/distributions/`],
+      });
+
+      addNode({
+        id: `${prefix}distTar`,
+        name: 'distTar',
+        module: mod.modulePath,
+        group: 'Distribution',
+        description: 'Genera el paquete de distribución TAR.',
+        dependsOn: [`${prefix}jar`, `${prefix}startScripts`],
+        inputs: [`${mod.dirPrefix}build/libs/`],
+        outputs: [`${mod.dirPrefix}build/distributions/`],
+      });
+
+      addNode({
+        id: `${prefix}installDist`,
+        name: 'installDist',
+        module: mod.modulePath,
+        group: 'Distribution',
+        description: 'Instala la aplicación desempaquetada en build/install/.',
+        dependsOn: [`${prefix}jar`, `${prefix}startScripts`],
+        inputs: [`${mod.dirPrefix}build/libs/`],
+        outputs: [`${mod.dirPrefix}build/install/`],
+      });
+
+      addNode({
+        id: `${prefix}generatePomFileForMavenPublication`,
+        name: 'generatePomFileForMavenPublication',
+        module: mod.modulePath,
+        group: 'Publishing',
+        description: 'Genera el descriptor Maven pom-default.xml.',
+        dependsOn: [],
+        inputs: [mod.buildFilePath],
+        outputs: [`${mod.dirPrefix}build/publications/maven/pom-default.xml`],
+      });
+
+      addNode({
+        id: `${prefix}generateMetadataFileForMavenPublication`,
+        name: 'generateMetadataFileForMavenPublication',
+        module: mod.modulePath,
+        group: 'Publishing',
+        description: 'Genera Gradle Module Metadata (module.json).',
+        dependsOn: [`${prefix}jar`],
+        inputs: [mod.buildFilePath],
+        outputs: [`${mod.dirPrefix}build/publications/maven/module.json`],
+      });
+
+      addNode({
+        id: `${prefix}publishToMavenLocal`,
+        name: 'publishToMavenLocal',
+        module: mod.modulePath,
+        group: 'Publishing',
+        description: 'Publica artefacto JAR y POM en el repositorio Maven local (~/.m2).',
+        dependsOn: [
+          `${prefix}jar`,
+          `${prefix}generatePomFileForMavenPublication`,
+          `${prefix}generateMetadataFileForMavenPublication`,
+        ],
+        inputs: [`${mod.dirPrefix}build/libs/`],
+        outputs: [`${mod.dirPrefix}build/publications/maven/maven-local.txt`],
+      });
+
+      addNode({
+        id: `${prefix}publish`,
+        name: 'publish',
+        module: mod.modulePath,
+        group: 'Publishing',
+        description: 'Publica todas las publicaciones configuradas en el repositorio.',
+        dependsOn: [`${prefix}publishToMavenLocal`],
+        inputs: [],
+        outputs: [],
+      });
 
       addNode({
         id: `${prefix}assemble`,
@@ -225,6 +593,28 @@ export class GradleBuildEngine {
         group: 'Build',
         description: 'Compila, verifica pruebas y ensambla el proyecto completo.',
         dependsOn: [`${prefix}assemble`, `${prefix}check`],
+        inputs: [],
+        outputs: [],
+      });
+
+      addNode({
+        id: `${prefix}buildNeeded`,
+        name: 'buildNeeded',
+        module: mod.modulePath,
+        group: 'Build',
+        description: 'Compila y prueba este proyecto y todos los proyectos de los que depende.',
+        dependsOn: [`${prefix}build`, ...projectDepsCompile],
+        inputs: [],
+        outputs: [],
+      });
+
+      addNode({
+        id: `${prefix}buildDependents`,
+        name: 'buildDependents',
+        module: mod.modulePath,
+        group: 'Build',
+        description: 'Compila y prueba este proyecto y todos los proyectos dependientes.',
+        dependsOn: [`${prefix}build`],
         inputs: [],
         outputs: [],
       });
@@ -282,12 +672,22 @@ export class GradleBuildEngine {
 
       aggregate('clean', 'Build', 'Limpia build/ en todos los módulos.');
       aggregate('compileJava', 'Build', 'Compila Java en todos los módulos.');
+      aggregate('compileKotlin', 'Build', 'Compila Kotlin en todos los módulos.');
       aggregate('classes', 'Build', 'Prepara clases en todos los módulos.');
       aggregate('test', 'Verification', 'Ejecuta pruebas en todos los módulos.');
+      aggregate('checkstyleMain', 'Verification', 'Verifica estilo en todos los módulos.');
+      aggregate('jacocoTestReport', 'Verification', 'Genera reporte JaCoCo en todos los módulos.');
       aggregate('check', 'Verification', 'Verifica todos los módulos.');
       aggregate('jar', 'Build', 'Genera JARs en todos los módulos.');
+      aggregate('javadoc', 'Documentation', 'Genera Javadoc en todos los módulos.');
+      aggregate('sourcesJar', 'Build', 'Genera sources JAR en todos los módulos.');
+      aggregate('distZip', 'Distribution', 'Empaqueta distribución ZIP en todos los módulos.');
+      aggregate('publishToMavenLocal', 'Publishing', 'Publica en Maven Local.');
+      aggregate('publish', 'Publishing', 'Publica todos los módulos.');
       aggregate('assemble', 'Build', 'Ensambla artefactos en todos los módulos.');
       aggregate('build', 'Build', 'Compila y prueba todo el proyecto.');
+      aggregate('buildNeeded', 'Build', 'Compila proyecto y dependencias.');
+      aggregate('buildDependents', 'Build', 'Compila proyecto y dependientes.');
       aggregate('run', 'Application', 'Ejecuta la aplicación principal.');
     }
 
@@ -298,6 +698,39 @@ export class GradleBuildEngine {
       module: '',
       group: 'Help',
       description: 'Lista todas las tareas disponibles en el proyecto.',
+      dependsOn: [],
+      inputs: [],
+      outputs: [],
+    });
+
+    addNode({
+      id: ':help',
+      name: 'help',
+      module: '',
+      group: 'Help',
+      description: 'Muestra ayuda general o detalle de una tarea con --task <nombre>.',
+      dependsOn: [],
+      inputs: [],
+      outputs: [],
+    });
+
+    addNode({
+      id: ':projects',
+      name: 'projects',
+      module: '',
+      group: 'Help',
+      description: 'Muestra la jerarquía de subproyectos configurados.',
+      dependsOn: [],
+      inputs: [],
+      outputs: [],
+    });
+
+    addNode({
+      id: ':properties',
+      name: 'properties',
+      module: '',
+      group: 'Help',
+      description: 'Lista las propiedades del proyecto y gradle.properties.',
       dependsOn: [],
       inputs: [],
       outputs: [],
@@ -315,6 +748,73 @@ export class GradleBuildEngine {
     });
 
     addNode({
+      id: ':dependencyInsight',
+      name: 'dependencyInsight',
+      module: '',
+      group: 'Help',
+      description: 'Inspecciona por qué se resolvió una dependencia (--dependency <nombre>).',
+      dependsOn: [],
+      inputs: [],
+      outputs: [],
+    });
+
+    addNode({
+      id: ':buildEnvironment',
+      name: 'buildEnvironment',
+      module: '',
+      group: 'Help',
+      description: 'Muestra el entorno de compilación, plugins y DSL activo.',
+      dependsOn: [],
+      inputs: [],
+      outputs: [],
+    });
+
+    addNode({
+      id: ':outgoingVariants',
+      name: 'outgoingVariants',
+      module: '',
+      group: 'Help',
+      description: 'Lista las variantes exportables (apiElements, runtimeElements).',
+      dependsOn: [],
+      inputs: [],
+      outputs: [],
+    });
+
+    addNode({
+      id: ':components',
+      name: 'components',
+      module: '',
+      group: 'Help',
+      description: 'Lista los componentes de software declarados por los plugins.',
+      dependsOn: [],
+      inputs: [],
+      outputs: [],
+    });
+
+    addNode({
+      id: ':model',
+      name: 'model',
+      module: '',
+      group: 'Help',
+      description: 'Muestra el resumen del modelo de configuración del proyecto.',
+      dependsOn: [],
+      inputs: [],
+      outputs: [],
+    });
+
+    // Build Setup tasks
+    addNode({
+      id: ':init',
+      name: 'init',
+      module: '',
+      group: 'Build Setup',
+      description: 'Inicializa la estructura base Gradle (--type java-application --dsl groovy|kotlin).',
+      dependsOn: [],
+      inputs: [],
+      outputs: ['settings.gradle', 'build.gradle', 'gradle.properties'],
+    });
+
+    addNode({
       id: ':wrapper',
       name: 'wrapper',
       module: '',
@@ -325,6 +825,17 @@ export class GradleBuildEngine {
       outputs: ['gradle/wrapper/gradle-wrapper.properties', 'gradlew', 'gradlew.bat'],
     });
 
+    addNode({
+      id: ':updateDaemonJvm',
+      name: 'updateDaemonJvm',
+      module: '',
+      group: 'Build Setup',
+      description: 'Genera gradle/gradle-daemon-jvm.properties (--jvm-version 21).',
+      dependsOn: [],
+      inputs: [],
+      outputs: ['gradle/gradle-daemon-jvm.properties'],
+    });
+
     return nodes;
   }
 
@@ -332,12 +843,16 @@ export class GradleBuildEngine {
     rawCommand: string,
     defaultFlags: GradleCliFlags
   ): { requestedTasks: string[]; flags: GradleCliFlags; unknownFlags: string[] } {
-    const tokens = rawCommand
-      .trim()
-      .split(/\s+/)
-      .filter(Boolean);
+    const tokens =
+      rawCommand
+        .trim()
+        .match(/"[^"]*"|'[^']*'|\S+/g)
+        ?.map((t) => t.replace(/^["']|["']$/g, '')) ?? [];
 
-    const flags: GradleCliFlags = { ...defaultFlags };
+    const flags: GradleCliFlags = {
+      ...defaultFlags,
+      excludedTasks: [...(defaultFlags.excludedTasks ?? [])],
+    };
     const requestedTasks: string[] = [];
     const unknownFlags: string[] = [];
 
@@ -351,10 +866,26 @@ export class GradleBuildEngine {
       else if (token === '--rerun-tasks') flags.rerunTasks = true;
       else if (token === '--offline') flags.offline = true;
       else if (token === '--info' || token === '-i') flags.info = true;
-      else if (token === '--stacktrace' || token === '-s') flags.stacktrace = true;
-      else if (token === '--parallel') flags.parallel = true;
+      else if (token === '--debug' || token === '-d') {
+        flags.debug = true;
+        flags.info = true;
+      } else if (token === '--quiet' || token === '-q') flags.quiet = true;
+      else if (token === '--warn' || token === '-w') flags.quiet = false;
+      else if (token === '--stacktrace' || token === '-s' || token === '--full-stacktrace' || token === '-S') {
+        flags.stacktrace = true;
+      } else if (token === '--parallel') flags.parallel = true;
+      else if (token === '--no-parallel') flags.parallel = false;
       else if (token === '--continue') flags.continueOnFailure = true;
+      else if (token === '--dry-run' || token === '-m') flags.dryRun = true;
+      else if (token === '--refresh-dependencies') flags.refreshDependencies = true;
+      else if (token === '--scan') flags.scan = true;
+      else if (token === '--all') flags.showAllTasks = true;
+      else if (token === '--daemon' || token === '--no-daemon') {
+        // Accepted standard Gradle daemon flags
+      } else if (token === '--status') flags.daemonStatus = true;
+      else if (token === '--stop') flags.stopDaemon = true;
       else if (token === '--version' || token === '-v') flags.showVersion = true;
+      else if (token === '--help' || token === '-h' || token === '-?') flags.showHelp = true;
       else if (token.startsWith('--gradle-version=')) {
         flags.gradleVersion = token.split('=')[1];
       } else if (token === '--gradle-version' && tokens[i + 1]) {
@@ -365,11 +896,55 @@ export class GradleBuildEngine {
       } else if (token === '--distribution-type' && tokens[i + 1]) {
         const dist = tokens[++i];
         if (dist === 'bin' || dist === 'all') flags.distributionType = dist;
+      } else if (token === '-x' || token === '--exclude-task') {
+        if (tokens[i + 1]) flags.excludedTasks!.push(tokens[++i]);
+      } else if (token.startsWith('--exclude-task=')) {
+        flags.excludedTasks!.push(token.split('=')[1]);
+      } else if (token === '--task' && tokens[i + 1]) {
+        flags.taskDetailTarget = tokens[++i];
+      } else if (token.startsWith('--task=')) {
+        flags.taskDetailTarget = token.split('=')[1];
+      } else if (token === '--tests' && tokens[i + 1]) {
+        flags.testFilter = tokens[++i];
+      } else if (token.startsWith('--tests=')) {
+        flags.testFilter = token.split('=')[1];
+      } else if (token === '--dependency' && tokens[i + 1]) {
+        flags.dependencyInsightTarget = tokens[++i];
+      } else if (token.startsWith('--dependency=')) {
+        flags.dependencyInsightTarget = token.split('=')[1];
+      } else if (token === '--configuration' && tokens[i + 1]) {
+        flags.configurationFilter = tokens[++i];
+      } else if (token.startsWith('--configuration=')) {
+        flags.configurationFilter = token.split('=')[1];
+      } else if (token === '--args' && tokens[i + 1]) {
+        flags.appArgs = tokens[++i];
+      } else if (token.startsWith('--args=')) {
+        flags.appArgs = token.slice('--args='.length);
+      } else if (token === '--type' && tokens[i + 1]) {
+        flags.initType = tokens[++i];
+      } else if (token.startsWith('--type=')) {
+        flags.initType = token.split('=')[1];
+      } else if (token === '--dsl' && tokens[i + 1]) {
+        const dslVal = tokens[++i];
+        if (dslVal === 'groovy' || dslVal === 'kotlin') flags.initDsl = dslVal;
+      } else if (token.startsWith('--dsl=')) {
+        const dslVal = token.split('=')[1];
+        if (dslVal === 'groovy' || dslVal === 'kotlin') flags.initDsl = dslVal;
+      } else if (token === '--jvm-version' && tokens[i + 1]) {
+        flags.jvmVersion = Number(tokens[++i]) || 21;
+      } else if (token.startsWith('--jvm-version=')) {
+        flags.jvmVersion = Number(token.split('=')[1]) || 21;
       } else if (token.startsWith('-')) unknownFlags.push(token);
       else requestedTasks.push(token);
     }
 
-    if (requestedTasks.length === 0 && !flags.showVersion) {
+    if (
+      requestedTasks.length === 0 &&
+      !flags.showVersion &&
+      !flags.showHelp &&
+      !flags.daemonStatus &&
+      !flags.stopDaemon
+    ) {
       requestedTasks.push('build');
     }
 
@@ -396,6 +971,9 @@ export class GradleBuildEngine {
     const generatedFiles: ProjectFile[] = [];
 
     const addLog = (level: LogEntry['level'], text: string) => {
+      if (flags.quiet && (level === 'LIFECYCLE' || level === 'INFO')) {
+        return;
+      }
       logs.push({
         id: `${logs.length}-${Math.random().toString(36).slice(2, 7)}`,
         level,
@@ -405,6 +983,90 @@ export class GradleBuildEngine {
     };
 
     const parsed = this.parseProject(files);
+
+    // Handle `--help` / `-h` / `-?`
+    if (flags.showHelp) {
+      addLog('OUTPUT', 'USAGE: ./gradlew [option...] [task...]');
+      addLog('OUTPUT', '');
+      addLog('OUTPUT', 'Opciones principales soportadas:');
+      addLog('OUTPUT', '  -h, -?, --help               Muestra este mensaje de ayuda.');
+      addLog('OUTPUT', '  -v, --version                Muestra versión de Gradle y JVM.');
+      addLog('OUTPUT', '  --status                     Muestra el estado de los daemons Gradle.');
+      addLog('OUTPUT', '  --stop                       Detiene todos los daemons activos y limpia caché.');
+      addLog('OUTPUT', '  -m, --dry-run                Ejecuta en seco (muestra orden DAG sin compilar).');
+      addLog('OUTPUT', '  -x, --exclude-task <tarea>   Excluye una tarea del grafo (ej. -x test).');
+      addLog('OUTPUT', '  --build-cache / --no-build-cache  Habilita o deshabilita el caché local.');
+      addLog('OUTPUT', '  --rerun-tasks                Ignora UP-TO-DATE / caché y re-ejecuta todo.');
+      addLog('OUTPUT', '  --refresh-dependencies       Refresca la resolución de dependencias.');
+      addLog('OUTPUT', '  --offline                    Ejecuta en modo sin conexión.');
+      addLog('OUTPUT', '  --parallel / --no-parallel   Ejecuta subproyectos en paralelo.');
+      addLog('OUTPUT', '  --continue                   Continúa tras fallos en tareas independientes.');
+      addLog('OUTPUT', '  -i, --info / -d, --debug / -q, --quiet   Nivel de detalle de logs.');
+      addLog('OUTPUT', '  -s, --stacktrace             Muestra trazas completas en errores.');
+      addLog('OUTPUT', '  --scan                       Genera informe Build Scan en build/reports/.');
+      addLog('OUTPUT', '  --tests <patron>             Filtra pruebas en :test.');
+      addLog('OUTPUT', '  --args "<argumentos>"        Pasa argumentos a main() en :run.');
+      return {
+        id: `build-${Date.now()}`,
+        command: rawCommand,
+        requestedTasks,
+        flags,
+        success: true,
+        startedAt: Date.now(),
+        totalDurationMs: 4,
+        tasks: [],
+        diagnostics: [],
+        logs,
+        artifacts: [],
+        testResults: [],
+        programOutput: [],
+        dependencyTree: this.buildDependencyTree(parsed),
+      };
+    }
+
+    // Handle `--status` and `--stop`
+    if (flags.daemonStatus) {
+      addLog('OUTPUT', '   PID STATUS   INFO');
+      addLog('OUTPUT', `  4812 IDLE     Gradle Studio Worker · Java ${parsed.modules[0]?.javaVersion ?? 21} · Caché: ${this.buildCache.size} entradas`);
+      return {
+        id: `build-${Date.now()}`,
+        command: rawCommand,
+        requestedTasks,
+        flags,
+        success: true,
+        startedAt: Date.now(),
+        totalDurationMs: 3,
+        tasks: [],
+        diagnostics: [],
+        logs,
+        artifacts: [],
+        testResults: [],
+        programOutput: [],
+        dependencyTree: this.buildDependencyTree(parsed),
+      };
+    }
+
+    if (flags.stopDaemon) {
+      this.clearCache();
+      addLog('OUTPUT', 'Stopping Daemon(s)');
+      addLog('OUTPUT', '1 Daemon stopped (caché de sesión reiniciada).');
+      return {
+        id: `build-${Date.now()}`,
+        command: rawCommand,
+        requestedTasks,
+        flags,
+        success: true,
+        startedAt: Date.now(),
+        totalDurationMs: 5,
+        tasks: [],
+        diagnostics: [],
+        logs,
+        artifacts: [],
+        testResults: [],
+        programOutput: [],
+        dependencyTree: this.buildDependencyTree(parsed),
+      };
+    }
 
     // Handle `--version` / `-v`
     if (flags.showVersion) {
@@ -443,6 +1105,10 @@ export class GradleBuildEngine {
         programOutput: [],
         dependencyTree: this.buildDependencyTree(parsed),
       };
+    }
+
+    if (flags.refreshDependencies) {
+      this.clearCache();
     }
 
     addLog('LIFECYCLE', `> Configure project`);
@@ -499,7 +1165,7 @@ export class GradleBuildEngine {
       };
     }
 
-    const graph = this.buildTaskGraph(parsed);
+    const graph = this.buildTaskGraph(parsed, files);
     const nodeMap = new Map<string, GradleTaskNode>(graph.map((n) => [n.id, n]));
 
     // Resolve requested task IDs (e.g. "build" -> ":build", ":app:test" -> ":app:test")
@@ -550,8 +1216,16 @@ export class GradleBuildEngine {
     const visited = new Set<string>();
     let cycleError: string | null = null;
 
+    const excludedSet = new Set(
+      (flags.excludedTasks ?? []).map((t) => (t.startsWith(':') ? t : `:${t}`))
+    );
+
     const visit = (taskId: string) => {
       if (cycleError || visited.has(taskId)) return;
+      if (excludedSet.has(taskId)) return;
+      const shortName = `:${taskId.split(':').pop()}`;
+      if (excludedSet.has(shortName)) return;
+
       if (visiting.has(taskId)) {
         cycleError = `Dependencia circular detectada en la tarea '${taskId}'.`;
         return;
@@ -607,6 +1281,23 @@ export class GradleBuildEngine {
     const dependencyTree = this.buildDependencyTree(parsed);
 
     for (const task of executionOrder) {
+      if (flags.dryRun) {
+        addLog('LIFECYCLE', `${task.id} SKIPPED`);
+        taskRecords.push({
+          taskId: task.id,
+          name: task.name,
+          module: task.module,
+          group: task.group,
+          outcome: 'SKIPPED',
+          durationMs: 0,
+          startOffsetMs: Math.round(performance.now() - runStart),
+          cacheKey: 'dry-run',
+          reason: 'Simulación --dry-run (-m)',
+          dependsOn: task.dependsOn,
+        });
+        continue;
+      }
+
       if (buildFailed && !flags.continueOnFailure) {
         taskRecords.push({
           taskId: task.id,
@@ -643,7 +1334,6 @@ export class GradleBuildEngine {
       // Handle :clean
       if (task.name === 'clean') {
         this.buildDirectoryArtifacts.delete(task.module);
-        // Wipe workspace up-to-date tracking for this module so next run executes or hits FROM-CACHE
         for (const key of [...this.lastWorkspaceHashes.keys()]) {
           if (key.startsWith(`${task.module}:`)) {
             this.lastWorkspaceHashes.delete(key);
@@ -673,13 +1363,31 @@ export class GradleBuildEngine {
         addLog('OUTPUT', `------------------------------------------------------------`);
         addLog('OUTPUT', `Tasks runnable from root project '${parsed.rootProjectName}'`);
         addLog('OUTPUT', `------------------------------------------------------------`);
-        for (const group of ['Application', 'Build', 'Verification', 'Help', 'Custom'] as const) {
+        const groupsToShow: Array<GradleTaskNode['group']> = flags.showAllTasks
+          ? [
+              'Application',
+              'Build',
+              'Verification',
+              'Distribution',
+              'Publishing',
+              'Documentation',
+              'Android',
+              'Build Setup',
+              'Custom',
+              'Help',
+            ]
+          : ['Application', 'Build', 'Verification', 'Build Setup', 'Help', 'Custom'];
+
+        for (const group of groupsToShow) {
           const groupTasks = graph.filter((g) => g.group === group);
           if (groupTasks.length === 0) continue;
           addLog('OUTPUT', `\n${group} tasks`);
           for (const gt of groupTasks) {
-            addLog('OUTPUT', `  ${gt.id.padEnd(28, ' ')} - ${gt.description}`);
+            addLog('OUTPUT', `  ${gt.id.padEnd(36, ' ')} - ${gt.description}`);
           }
+        }
+        if (!flags.showAllTasks) {
+          addLog('OUTPUT', `\nUsa './gradlew tasks --all' para ver todas las tareas (Distribution, Publishing, Documentation).`);
         }
         taskRecords.push({
           taskId: task.id,
@@ -696,12 +1404,109 @@ export class GradleBuildEngine {
         continue;
       }
 
+      // Handle :help
+      if (task.name === 'help') {
+        addLog('LIFECYCLE', `> Task ${task.id}`);
+        const targetName = flags.taskDetailTarget;
+        if (targetName) {
+          const found =
+            nodeMap.get(targetName.startsWith(':') ? targetName : `:${targetName}`) ??
+            graph.find((g) => g.name === targetName);
+          if (found) {
+            addLog('OUTPUT', `Detailed task information for ${found.id}`);
+            addLog('OUTPUT', `  Path:        ${found.id}`);
+            addLog('OUTPUT', `  Group:       ${found.group}`);
+            addLog('OUTPUT', `  Description: ${found.description}`);
+            addLog('OUTPUT', `  DependsOn:   ${found.dependsOn.join(', ') || '(ninguna)'}`);
+            addLog('OUTPUT', `  Inputs:      ${found.inputs.join(', ') || '(ninguno)'}`);
+            addLog('OUTPUT', `  Outputs:     ${found.outputs.join(', ') || '(ninguno)'}`);
+          } else {
+            addLog('WARN', `No se encontró la tarea '${targetName}'.`);
+          }
+        } else {
+          addLog('OUTPUT', `Welcome to Gradle (${parsed.rootProjectName}).`);
+          addLog('OUTPUT', `Para ver la ayuda de una tarea específica: ./gradlew help --task <tarea>`);
+          addLog('OUTPUT', `Para listar todas las tareas: ./gradlew tasks --all`);
+        }
+        taskRecords.push({
+          taskId: task.id,
+          name: task.name,
+          module: task.module,
+          group: task.group,
+          outcome: 'EXECUTED',
+          durationMs: 4,
+          startOffsetMs,
+          cacheKey,
+          reason: 'Ayuda de Gradle',
+          dependsOn: task.dependsOn,
+        });
+        continue;
+      }
+
+      // Handle :projects
+      if (task.name === 'projects') {
+        addLog('LIFECYCLE', `> Task ${task.id}`);
+        addLog('OUTPUT', `------------------------------------------------------------`);
+        addLog('OUTPUT', `Root project '${parsed.rootProjectName}'`);
+        addLog('OUTPUT', `------------------------------------------------------------`);
+        if (parsed.includedModules.length === 0) {
+          addLog('OUTPUT', 'No sub-projects');
+        } else {
+          parsed.includedModules.forEach((m, idx) => {
+            const prefixChar = idx === parsed.includedModules.length - 1 ? '\\---' : '+---';
+            addLog('OUTPUT', `${prefixChar} Project '${m}'`);
+          });
+        }
+        taskRecords.push({
+          taskId: task.id,
+          name: task.name,
+          module: task.module,
+          group: task.group,
+          outcome: 'EXECUTED',
+          durationMs: 4,
+          startOffsetMs,
+          cacheKey,
+          reason: 'Listado de proyectos y módulos',
+          dependsOn: task.dependsOn,
+        });
+        continue;
+      }
+
+      // Handle :properties
+      if (task.name === 'properties') {
+        addLog('LIFECYCLE', `> Task ${task.id}`);
+        addLog('OUTPUT', `name: ${parsed.rootProjectName}`);
+        addLog('OUTPUT', `group: ${parsed.modules[0]?.group ?? 'com.ejemplo'}`);
+        addLog('OUTPUT', `version: ${parsed.modules[0]?.version ?? '1.0.0'}`);
+        addLog('OUTPUT', `javaToolchain: Java ${parsed.modules[0]?.javaVersion ?? 21}`);
+        addLog('OUTPUT', `buildDir: build/`);
+        for (const [k, v] of Object.entries(parsed.properties)) {
+          addLog('OUTPUT', `${k}: ${v}`);
+        }
+        taskRecords.push({
+          taskId: task.id,
+          name: task.name,
+          module: task.module,
+          group: task.group,
+          outcome: 'EXECUTED',
+          durationMs: 4,
+          startOffsetMs,
+          cacheKey,
+          reason: 'Propiedades del proyecto',
+          dependsOn: task.dependsOn,
+        });
+        continue;
+      }
+
       // Handle :dependencies
       if (task.name === 'dependencies') {
         addLog('LIFECYCLE', `> Task ${task.id}`);
         for (const rootNode of dependencyTree) {
           addLog('OUTPUT', `${rootNode.label}`);
-          for (const scopeNode of rootNode.children) {
+          const scopes = flags.configurationFilter
+            ? rootNode.children.filter((s) => s.label === flags.configurationFilter)
+            : rootNode.children;
+          for (const scopeNode of scopes) {
             addLog('OUTPUT', `+--- ${scopeNode.label}`);
             for (const depNode of scopeNode.children) {
               addLog('OUTPUT', `|    +--- ${depNode.label}`);
@@ -718,6 +1523,163 @@ export class GradleBuildEngine {
           startOffsetMs,
           cacheKey,
           reason: 'Resolución del grafo de dependencias',
+          dependsOn: task.dependsOn,
+        });
+        continue;
+      }
+
+      // Handle :dependencyInsight
+      if (task.name === 'dependencyInsight') {
+        addLog('LIFECYCLE', `> Task ${task.id}`);
+        const target = (flags.dependencyInsightTarget ?? '').toLowerCase();
+        if (!target) {
+          addLog('OUTPUT', `Especifica una dependencia con --dependency <nombre>, ej: ./gradlew dependencyInsight --dependency junit`);
+        } else {
+          let matches = 0;
+          for (const m of parsed.modules) {
+            for (const dep of m.dependencies) {
+              if (dep.raw.toLowerCase().includes(target)) {
+                matches++;
+                addLog(
+                  'OUTPUT',
+                  `${dep.group ?? ''}:${dep.artifact ?? dep.projectPath}:${dep.version ?? ''}`
+                );
+                addLog('OUTPUT', `   variant "${dep.scope}" en módulo ${m.modulePath || ':root'}`);
+              }
+            }
+          }
+          if (matches === 0) {
+            addLog('OUTPUT', `No se encontraron dependencias que coincidan con '${target}'.`);
+          }
+        }
+        taskRecords.push({
+          taskId: task.id,
+          name: task.name,
+          module: task.module,
+          group: task.group,
+          outcome: 'EXECUTED',
+          durationMs: 6,
+          startOffsetMs,
+          cacheKey,
+          reason: 'Análisis de dependencia',
+          dependsOn: task.dependsOn,
+        });
+        continue;
+      }
+
+      // Handle :buildEnvironment / :outgoingVariants / :components / :model
+      if (task.name === 'buildEnvironment') {
+        addLog('LIFECYCLE', `> Task ${task.id}`);
+        for (const m of parsed.modules) {
+          addLog('OUTPUT', `Módulo ${m.modulePath || ':root'} (${m.buildFilePath})`);
+          addLog('OUTPUT', `  DSL: ${m.dsl} | Java ${m.javaVersion}`);
+          for (const p of m.plugins) {
+            addLog('OUTPUT', `  +--- plugin ${p.id}${p.version ? `:${p.version}` : ''}`);
+          }
+        }
+        taskRecords.push({
+          taskId: task.id,
+          name: task.name,
+          module: task.module,
+          group: task.group,
+          outcome: 'EXECUTED',
+          durationMs: 4,
+          startOffsetMs,
+          cacheKey,
+          reason: 'Entorno de compilación',
+          dependsOn: task.dependsOn,
+        });
+        continue;
+      }
+
+      if (task.name === 'outgoingVariants') {
+        addLog('LIFECYCLE', `> Task ${task.id}`);
+        for (const m of parsed.modules) {
+          addLog('OUTPUT', `Module ${m.modulePath || ':root'}`);
+          addLog('OUTPUT', `  Variant apiElements (org.gradle.category=library, org.gradle.usage=java-api)`);
+          addLog('OUTPUT', `  Variant runtimeElements (org.gradle.category=library, org.gradle.usage=java-runtime)`);
+        }
+        taskRecords.push({
+          taskId: task.id,
+          name: task.name,
+          module: task.module,
+          group: task.group,
+          outcome: 'EXECUTED',
+          durationMs: 4,
+          startOffsetMs,
+          cacheKey,
+          reason: 'Variantes exportables del proyecto',
+          dependsOn: task.dependsOn,
+        });
+        continue;
+      }
+
+      if (task.name === 'components' || task.name === 'model') {
+        addLog('LIFECYCLE', `> Task ${task.id}`);
+        for (const m of parsed.modules) {
+          addLog('OUTPUT', `SoftwareComponent '${m.androidConfig ? 'android' : 'java'}' en ${m.modulePath || ':root'}`);
+          addLog('OUTPUT', `  SourceSets: main (Java ${m.javaVersion}), test`);
+          addLog('OUTPUT', `  Repositories: ${m.repositories.join(', ') || 'none'}`);
+        }
+        taskRecords.push({
+          taskId: task.id,
+          name: task.name,
+          module: task.module,
+          group: task.group,
+          outcome: 'EXECUTED',
+          durationMs: 4,
+          startOffsetMs,
+          cacheKey,
+          reason: `Inspección ${task.name}`,
+          dependsOn: task.dependsOn,
+        });
+        continue;
+      }
+
+      // Handle :init
+      if (task.name === 'init') {
+        const dsl = flags.initDsl ?? 'groovy';
+        const initType = flags.initType ?? 'java-application';
+        addLog('LIFECYCLE', `> Task ${task.id}`);
+        addLog('OUTPUT', `Proyecto verificado/inicializado con tipo '${initType}' y DSL '${dsl}'.`);
+        taskRecords.push({
+          taskId: task.id,
+          name: task.name,
+          module: task.module,
+          group: task.group,
+          outcome: 'EXECUTED',
+          durationMs: 8,
+          startOffsetMs,
+          cacheKey,
+          reason: `Inicialización ${initType} (${dsl})`,
+          dependsOn: task.dependsOn,
+        });
+        continue;
+      }
+
+      // Handle :updateDaemonJvm
+      if (task.name === 'updateDaemonJvm') {
+        const jvmVer = flags.jvmVersion ?? parsed.modules[0]?.javaVersion ?? 21;
+        const daemonProps = `# Configurado por ./gradlew updateDaemonJvm
+toolchainVersion=${jvmVer}
+`;
+        generatedFiles.push({
+          path: 'gradle/gradle-daemon-jvm.properties',
+          language: 'properties',
+          content: daemonProps,
+        });
+        addLog('LIFECYCLE', `> Task ${task.id}`);
+        addLog('OUTPUT', `Archivo gradle/gradle-daemon-jvm.properties actualizado a Java ${jvmVer}.`);
+        taskRecords.push({
+          taskId: task.id,
+          name: task.name,
+          module: task.module,
+          group: task.group,
+          outcome: 'EXECUTED',
+          durationMs: 6,
+          startOffsetMs,
+          cacheKey,
+          reason: `Daemon JVM fijado a Java ${jvmVer}`,
           dependsOn: task.dependsOn,
         });
         continue;
@@ -869,13 +1831,10 @@ if exist "gradle\\wrapper\\gradle-wrapper.jar" (
 
       // Execute task logic
       if (task.name === 'compileJava' || task.name === 'compileKotlin') {
-        const srcPrefix = `${mod.dirPrefix}src/main/`;
-        const mainSources = files.filter(
-          (f) =>
-            f.path.startsWith(srcPrefix) &&
-            (task.name === 'compileKotlin'
-              ? f.path.endsWith('.kt') || f.path.endsWith('.java')
-              : f.path.endsWith('.java'))
+        const mainSources = this.findModuleMainSources(
+          files,
+          mod,
+          task.name === 'compileKotlin'
         );
 
         if (mainSources.length === 0) {
@@ -889,7 +1848,7 @@ if exist "gradle\\wrapper\\gradle-wrapper.jar" (
             durationMs: 1,
             startOffsetMs,
             cacheKey,
-            reason: 'Sin archivos fuente en src/main',
+            reason: 'Sin archivos fuente en src/main ni src/',
             dependsOn: task.dependsOn,
           });
           continue;
@@ -949,7 +1908,13 @@ if exist "gradle\\wrapper\\gradle-wrapper.jar" (
           };
         });
 
-        compiledByModule.set(task.module, compiled.classes);
+        compiledByModule.set(
+          task.module,
+          this.mergeCompiledClasses(
+            compiledByModule.get(task.module) ?? [],
+            compiled.classes
+          )
+        );
         artifacts.push(...taskArtifacts);
         this.buildDirectoryArtifacts.set(task.id, taskArtifacts);
         this.lastWorkspaceHashes.set(task.id, cacheKey);
@@ -985,7 +1950,10 @@ if exist "gradle\\wrapper\\gradle-wrapper.jar" (
 
       if (task.name === 'processResources') {
         const resPrefix = `${mod.dirPrefix}src/main/resources/`;
-        const resFiles = files.filter((f) => f.path.startsWith(resPrefix));
+        const androidResPrefix = `${mod.dirPrefix}src/main/res/`;
+        const resFiles = files.filter(
+          (f) => f.path.startsWith(resPrefix) || f.path.startsWith(androidResPrefix)
+        );
         if (resFiles.length === 0) {
           addLog('LIFECYCLE', `> Task ${task.id} NO-SOURCE`);
           taskRecords.push({
@@ -1003,12 +1971,17 @@ if exist "gradle\\wrapper\\gradle-wrapper.jar" (
           continue;
         }
 
-        const resArtifacts: BuildArtifact[] = resFiles.map((f) => ({
-          path: `${mod.dirPrefix}build/resources/main/${f.path.slice(resPrefix.length)}`,
-          kind: 'resource',
-          sizeBytes: new Blob([f.content]).size,
-          content: f.content,
-        }));
+        const resArtifacts: BuildArtifact[] = resFiles.map((f) => {
+          const relName = f.path.startsWith(resPrefix)
+            ? f.path.slice(resPrefix.length)
+            : `res/${f.path.slice(androidResPrefix.length)}`;
+          return {
+            path: `${mod.dirPrefix}build/resources/main/${relName}`,
+            kind: 'resource',
+            sizeBytes: new Blob([f.content]).size,
+            content: f.content,
+          };
+        });
         artifacts.push(...resArtifacts);
         this.buildDirectoryArtifacts.set(task.id, resArtifacts);
         this.lastWorkspaceHashes.set(task.id, cacheKey);
@@ -1030,10 +2003,7 @@ if exist "gradle\\wrapper\\gradle-wrapper.jar" (
       }
 
       if (task.name === 'compileTestJava') {
-        const testPrefix = `${mod.dirPrefix}src/test/`;
-        const testSources = files.filter(
-          (f) => f.path.startsWith(testPrefix) && (f.path.endsWith('.java') || f.path.endsWith('.kt'))
-        );
+        const testSources = this.findModuleTestSources(files, mod);
 
         if (testSources.length === 0) {
           addLog('LIFECYCLE', `> Task ${task.id} NO-SOURCE`);
@@ -1153,7 +2123,16 @@ if exist "gradle\\wrapper\\gradle-wrapper.jar" (
             .flatMap((d) => compiledByModule.get(d.projectPath!) ?? []),
         ];
 
-        const results = executeUnitTests(allAvailableMain, testClasses, task.module);
+        let results = executeUnitTests(allAvailableMain, testClasses, task.module);
+        if (flags.testFilter) {
+          const pattern = flags.testFilter.toLowerCase();
+          results = results.filter(
+            (r) =>
+              r.className.toLowerCase().includes(pattern) ||
+              r.methodName.toLowerCase().includes(pattern) ||
+              `${r.className}.${r.methodName}`.toLowerCase().includes(pattern)
+          );
+        }
         testResults.push(...results);
 
         const failedTests = results.filter((r) => r.status === 'FAILED');
@@ -1357,7 +2336,7 @@ VersionName: ${mod.androidConfig?.versionName ?? mod.version}
         continue;
       }
 
-      if (task.name === 'run') {
+      if (task.name === 'run' || task.name === 'bootRun') {
         const moduleClasses = [
           ...(compiledByModule.get(task.module) ?? []),
           ...mod.dependencies
@@ -1367,7 +2346,6 @@ VersionName: ${mod.androidConfig?.versionName ?? mod.version}
 
         addLog('LIFECYCLE', `> Task ${task.id}`);
         if (moduleClasses.length === 0 && task.module === '' && parsed.modules.length > 1) {
-          // Root aggregate `:run` delegates to submodule `:app:run`
           taskRecords.push({
             taskId: task.id,
             name: task.name,
@@ -1410,6 +2388,10 @@ VersionName: ${mod.androidConfig?.versionName ?? mod.version}
           continue;
         }
 
+        if (flags.appArgs) {
+          addLog('INFO', `Argumentos pasados: [${flags.appArgs}]`);
+        }
+
         for (const line of runResult.output) {
           programOutput.push(line);
           addLog('OUTPUT', line);
@@ -1425,6 +2407,320 @@ VersionName: ${mod.androidConfig?.versionName ?? mod.version}
           startOffsetMs,
           cacheKey,
           reason: `Salida estándar: ${runResult.output.length} línea(s)`,
+          dependsOn: task.dependsOn,
+        });
+        continue;
+      }
+
+      // Checkstyle / Lint static analysis
+      if (task.name === 'checkstyleMain' || task.name === 'checkstyleTest' || task.name === 'lintDebug') {
+        const isTest = task.name === 'checkstyleTest';
+        const srcFiles = isTest
+          ? this.findModuleTestSources(files, mod)
+          : this.findModuleMainSources(files, mod, true);
+        const warnings: string[] = [];
+        for (const f of srcFiles) {
+          const fileLines = f.content.split('\n');
+          fileLines.forEach((l, i) => {
+            if (l.length > 120) warnings.push(`${f.path}:${i + 1}: Línea supera 120 caracteres (${l.length})`);
+            if (/\bTODO\b/.test(l)) warnings.push(`${f.path}:${i + 1}: Comentario TODO pendiente`);
+          });
+        }
+        const reportContent = `Style / Lint Report (${task.id})
+Archivos analizados: ${srcFiles.length}
+Incidencias: ${warnings.length}
+${warnings.length > 0 ? warnings.join('\n') : 'Sin incidencias de estilo.'}
+`;
+        artifacts.push({
+          path: `${mod.dirPrefix}build/reports/checkstyle/${task.name}.txt`,
+          kind: 'report',
+          sizeBytes: new Blob([reportContent]).size,
+          content: reportContent,
+        });
+        addLog('LIFECYCLE', `> Task ${task.id}`);
+        if (warnings.length > 0 && flags.info) {
+          warnings.forEach((w) => addLog('WARN', w));
+        }
+        taskRecords.push({
+          taskId: task.id,
+          name: task.name,
+          module: task.module,
+          group: task.group,
+          outcome: 'EXECUTED',
+          durationMs: 9,
+          startOffsetMs,
+          cacheKey,
+          reason: `${srcFiles.length} archivo(s) analizado(s) · ${warnings.length} aviso(s)`,
+          dependsOn: task.dependsOn,
+        });
+        continue;
+      }
+
+      // JaCoCo coverage report
+      if (task.name === 'jacocoTestReport') {
+        const modClasses = compiledByModule.get(task.module) ?? [];
+        const totalMethods = modClasses.reduce((sum, c) => sum + c.methods.length, 0);
+        const passed = testResults.filter((t) => t.status === 'PASSED').length;
+        const pct = totalMethods > 0 ? Math.min(100, Math.round((passed / Math.max(1, totalMethods)) * 100)) : 0;
+        const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<report name="${parsed.rootProjectName}">
+  <counter type="CLASS" covered="${modClasses.length}" missed="0"/>
+  <counter type="METHOD" covered="${Math.min(totalMethods, passed)}" missed="${Math.max(0, totalMethods - passed)}"/>
+  <summary coveragePercent="${pct}%"/>
+</report>
+`;
+        artifacts.push({
+          path: `${mod.dirPrefix}build/reports/jacoco/test/jacocoTestReport.xml`,
+          kind: 'coverage',
+          sizeBytes: new Blob([xml]).size,
+          content: xml,
+        });
+        addLog('LIFECYCLE', `> Task ${task.id}`);
+        addLog('OUTPUT', `Cobertura JaCoCo estimada: ${pct}% (${modClasses.length} clases, ${totalMethods} métodos)`);
+        taskRecords.push({
+          taskId: task.id,
+          name: task.name,
+          module: task.module,
+          group: task.group,
+          outcome: 'EXECUTED',
+          durationMs: 12,
+          startOffsetMs,
+          cacheKey,
+          reason: `Cobertura JaCoCo ${pct}%`,
+          dependsOn: task.dependsOn,
+        });
+        continue;
+      }
+
+      // Javadoc generation & javadocJar / sourcesJar / bootJar / war
+      if (task.name === 'javadoc' || task.name === 'javadocJar') {
+        const modClasses = compiledByModule.get(task.module) ?? [];
+        const html = `<!doctype html>
+<html lang="es"><head><meta charset="utf-8"><title>Javadoc - ${parsed.rootProjectName}</title></head>
+<body>
+<h1>API Documentation · ${parsed.rootProjectName} (${mod.version})</h1>
+${modClasses
+  .map(
+    (c) =>
+      `<section><h2>${c.fqcn}</h2><ul>${c.methods
+        .map((m) => `<li><code>${m.returnType} ${m.name}(${m.params.map((p) => `${p.type} ${p.name}`).join(', ')})</code></li>`)
+        .join('')}</ul></section>`
+  )
+  .join('\n')}
+</body></html>`;
+        artifacts.push({
+          path: `${mod.dirPrefix}build/docs/javadoc/index.html`,
+          kind: 'docs',
+          sizeBytes: new Blob([html]).size,
+          content: html,
+        });
+        if (task.name === 'javadocJar') {
+          const zip = new JSZip();
+          zip.file('index.html', html);
+          const base64 = await zip.generateAsync({ type: 'base64' });
+          const artifactBase = mod.modulePath ? mod.modulePath.replace(/^:/, '') : parsed.rootProjectName;
+          artifacts.push({
+            path: `${mod.dirPrefix}build/libs/${artifactBase}-${mod.version}-javadoc.jar`,
+            kind: 'jar',
+            sizeBytes: Math.round((base64.length * 3) / 4),
+            content: html,
+            binaryBase64: base64,
+          });
+        }
+        addLog('LIFECYCLE', `> Task ${task.id}`);
+        taskRecords.push({
+          taskId: task.id,
+          name: task.name,
+          module: task.module,
+          group: task.group,
+          outcome: 'EXECUTED',
+          durationMs: 14,
+          startOffsetMs,
+          cacheKey,
+          reason: 'Documentación Javadoc generada',
+          dependsOn: task.dependsOn,
+        });
+        continue;
+      }
+
+      if (task.name === 'sourcesJar' || task.name === 'bootJar' || task.name === 'war') {
+        const artifactBase = mod.modulePath ? mod.modulePath.replace(/^:/, '') : parsed.rootProjectName;
+        const zip = new JSZip();
+        const modSrcs = this.findModuleMainSources(files, mod, true);
+        for (const sf of modSrcs) zip.file(sf.path, sf.content);
+        const suffix = task.name === 'sourcesJar' ? '-sources.jar' : task.name === 'war' ? '.war' : '-boot.jar';
+        const summary = `Archivo ${artifactBase}-${mod.version}${suffix}\nEntradas: ${modSrcs.length}`;
+        zip.file('META-INF/MANIFEST.MF', `Manifest-Version: 1.0\nMain-Class: ${mod.mainClass ?? ''}\n`);
+        const base64 = await zip.generateAsync({ type: 'base64' });
+        artifacts.push({
+          path: `${mod.dirPrefix}build/libs/${artifactBase}-${mod.version}${suffix}`,
+          kind: 'jar',
+          sizeBytes: Math.round((base64.length * 3) / 4),
+          content: summary,
+          binaryBase64: base64,
+        });
+        addLog('LIFECYCLE', `> Task ${task.id}`);
+        taskRecords.push({
+          taskId: task.id,
+          name: task.name,
+          module: task.module,
+          group: task.group,
+          outcome: 'EXECUTED',
+          durationMs: 15,
+          startOffsetMs,
+          cacheKey,
+          reason: `Empaquetado ${artifactBase}-${mod.version}${suffix}`,
+          dependsOn: task.dependsOn,
+        });
+        continue;
+      }
+
+      // Distribution tasks: startScripts, distZip, distTar, installDist
+      if (task.name === 'startScripts' || task.name === 'distZip' || task.name === 'distTar' || task.name === 'installDist') {
+        const artifactBase = mod.modulePath ? mod.modulePath.replace(/^:/, '') : parsed.rootProjectName;
+        const launcher = `#!/bin/sh\nexec java -cp "lib/${artifactBase}-${mod.version}.jar" ${mod.mainClass ?? 'Main'} "$@"\n`;
+        if (task.name === 'startScripts') {
+          artifacts.push({
+            path: `${mod.dirPrefix}build/scripts/${artifactBase}`,
+            kind: 'resource',
+            sizeBytes: new Blob([launcher]).size,
+            content: launcher,
+          });
+        } else {
+          const zip = new JSZip();
+          zip.file(`${artifactBase}-${mod.version}/bin/${artifactBase}`, launcher);
+          zip.file(`${artifactBase}-${mod.version}/lib/${artifactBase}-${mod.version}.jar`, 'JAR payload');
+          const base64 = await zip.generateAsync({ type: 'base64' });
+          const ext = task.name === 'distTar' ? '.tar' : '.zip';
+          artifacts.push({
+            path:
+              task.name === 'installDist'
+                ? `${mod.dirPrefix}build/install/${artifactBase}/bin/${artifactBase}`
+                : `${mod.dirPrefix}build/distributions/${artifactBase}-${mod.version}${ext}`,
+            kind: task.name === 'installDist' ? 'resource' : 'zip',
+            sizeBytes: Math.round((base64.length * 3) / 4),
+            content: launcher,
+            binaryBase64: task.name === 'installDist' ? undefined : base64,
+          });
+        }
+        addLog('LIFECYCLE', `> Task ${task.id}`);
+        taskRecords.push({
+          taskId: task.id,
+          name: task.name,
+          module: task.module,
+          group: task.group,
+          outcome: 'EXECUTED',
+          durationMs: 14,
+          startOffsetMs,
+          cacheKey,
+          reason: `Distribución ${task.name} completada`,
+          dependsOn: task.dependsOn,
+        });
+        continue;
+      }
+
+      // Publishing tasks: POM, module.json, publishToMavenLocal, publish
+      if (
+        task.name === 'generatePomFileForMavenPublication' ||
+        task.name === 'generateMetadataFileForMavenPublication' ||
+        task.name === 'publishToMavenLocal'
+      ) {
+        const artifactBase = mod.modulePath ? mod.modulePath.replace(/^:/, '') : parsed.rootProjectName;
+        if (task.name === 'generatePomFileForMavenPublication') {
+          const pom = `<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>${mod.group}</groupId>
+  <artifactId>${artifactBase}</artifactId>
+  <version>${mod.version}</version>
+  <dependencies>
+${mod.dependencies
+  .filter((d) => d.group && d.artifact)
+  .map(
+    (d) =>
+      `    <dependency>\n      <groupId>${d.group}</groupId>\n      <artifactId>${d.artifact}</artifactId>\n      <version>${d.version ?? '1.0.0'}</version>\n    </dependency>`
+  )
+  .join('\n')}
+  </dependencies>
+</project>
+`;
+          artifacts.push({
+            path: `${mod.dirPrefix}build/publications/maven/pom-default.xml`,
+            kind: 'pom',
+            sizeBytes: new Blob([pom]).size,
+            content: pom,
+          });
+        } else if (task.name === 'generateMetadataFileForMavenPublication') {
+          const modJson = JSON.stringify(
+            {
+              formatVersion: '1.1',
+              component: { group: mod.group, module: artifactBase, version: mod.version },
+              createdBy: { gradle: { version: '8.11.1' } },
+            },
+            null,
+            2
+          );
+          artifacts.push({
+            path: `${mod.dirPrefix}build/publications/maven/module.json`,
+            kind: 'pom',
+            sizeBytes: new Blob([modJson]).size,
+            content: modJson,
+          });
+        } else {
+          const m2Path = `~/.m2/repository/${mod.group.replace(/\./g, '/')}/${artifactBase}/${mod.version}/`;
+          const summary = `Publicado en Maven Local:\n${m2Path}${artifactBase}-${mod.version}.jar\n${m2Path}${artifactBase}-${mod.version}.pom`;
+          artifacts.push({
+            path: `${mod.dirPrefix}build/publications/maven/maven-local.txt`,
+            kind: 'report',
+            sizeBytes: new Blob([summary]).size,
+            content: summary,
+          });
+          addLog('OUTPUT', `Publicado en ${m2Path}`);
+        }
+        addLog('LIFECYCLE', `> Task ${task.id}`);
+        taskRecords.push({
+          taskId: task.id,
+          name: task.name,
+          module: task.module,
+          group: task.group,
+          outcome: 'EXECUTED',
+          durationMs: 10,
+          startOffsetMs,
+          cacheKey,
+          reason: `Publicación ${task.name}`,
+          dependsOn: task.dependsOn,
+        });
+        continue;
+      }
+
+      // Android release / bundle tasks
+      if (task.name === 'assembleRelease' || task.name === 'bundleDebug' || task.name === 'bundleRelease') {
+        const isBundle = task.name.startsWith('bundle');
+        const variant = task.name.endsWith('Release') ? 'release' : 'debug';
+        const ext = isBundle ? 'aab' : 'apk';
+        const outPath = `${mod.dirPrefix}build/outputs/${isBundle ? 'bundle' : 'apk'}/${variant}/app-${variant}.${ext}`;
+        const info = `Android ${isBundle ? 'App Bundle (.aab)' : 'APK'} (${variant})\nApplicationId: ${mod.androidConfig?.applicationId ?? 'com.example.app'}\nVersion: ${mod.androidConfig?.versionName ?? mod.version}`;
+        const zip = new JSZip();
+        zip.file('build-info.txt', info);
+        const base64 = await zip.generateAsync({ type: 'base64' });
+        artifacts.push({
+          path: outPath,
+          kind: isBundle ? 'bundle' : 'apk',
+          sizeBytes: Math.round((base64.length * 3) / 4),
+          content: info,
+          binaryBase64: base64,
+        });
+        addLog('LIFECYCLE', `> Task ${task.id}`);
+        taskRecords.push({
+          taskId: task.id,
+          name: task.name,
+          module: task.module,
+          group: task.group,
+          outcome: 'EXECUTED',
+          durationMs: 18,
+          startOffsetMs,
+          cacheKey,
+          reason: `Empaquetado ${outPath}`,
           dependsOn: task.dependsOn,
         });
         continue;
@@ -1453,7 +2749,7 @@ VersionName: ${mod.androidConfig?.versionName ?? mod.version}
         continue;
       }
 
-      // Lifecycle aggregator tasks (`classes`, `testClasses`, `check`, `assemble`, `build`)
+      // Lifecycle / Android intermediate aggregator tasks
       addLog('LIFECYCLE', `> Task ${task.id}`);
       taskRecords.push({
         taskId: task.id,
@@ -1467,6 +2763,22 @@ VersionName: ${mod.androidConfig?.versionName ?? mod.version}
         reason: 'Tarea de ciclo de vida completada',
         dependsOn: task.dependsOn,
       });
+    }
+
+    if (flags.scan) {
+      const scanReport = `Gradle Build Scan Summary
+Proyecto: ${parsed.rootProjectName}
+Comando: ${rawCommand}
+Tareas ejecutadas: ${taskRecords.length}
+Estado: ${buildFailed ? 'FAILED' : 'SUCCESSFUL'}
+`;
+      artifacts.push({
+        path: 'build/reports/build-scan.txt',
+        kind: 'report',
+        sizeBytes: new Blob([scanReport]).size,
+        content: scanReport,
+      });
+      addLog('LIFECYCLE', 'Build Scan generado en build/reports/build-scan.txt');
     }
 
     const totalDurationMs = Math.max(

@@ -92,7 +92,7 @@ export const ArtifactsView: React.FC<ArtifactsViewProps> = ({
                     onClick={() => setSelectedPath(art.path)}
                     className="flex-1 min-w-0 text-left flex items-center gap-2.5"
                   >
-                    {art.kind === 'jar' || art.kind === 'apk' ? (
+                    {art.kind === 'jar' || art.kind === 'apk' || art.kind === 'zip' || art.kind === 'bundle' ? (
                       <Archive className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" aria-hidden="true" />
                     ) : (
                       <FileText className="w-4 h-4 text-slate-500 dark:text-slate-400 shrink-0" aria-hidden="true" />

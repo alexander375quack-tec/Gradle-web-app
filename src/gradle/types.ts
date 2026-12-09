@@ -102,7 +102,17 @@ export interface GradleTaskNode {
   id: string;
   name: string;
   module: string;
-  group: 'Build' | 'Verification' | 'Application' | 'Help' | 'Build Setup' | 'Custom';
+  group:
+    | 'Build'
+    | 'Verification'
+    | 'Application'
+    | 'Documentation'
+    | 'Distribution'
+    | 'Publishing'
+    | 'Android'
+    | 'Help'
+    | 'Build Setup'
+    | 'Custom';
   description: string;
   dependsOn: string[];
   inputs: string[];
@@ -131,7 +141,18 @@ export interface LogEntry {
 
 export interface BuildArtifact {
   path: string;
-  kind: 'jar' | 'apk' | 'class' | 'manifest' | 'report' | 'resource';
+  kind:
+    | 'jar'
+    | 'apk'
+    | 'bundle'
+    | 'zip'
+    | 'pom'
+    | 'docs'
+    | 'coverage'
+    | 'class'
+    | 'manifest'
+    | 'report'
+    | 'resource';
   sizeBytes: number;
   content: string;
   binaryBase64?: string;
@@ -161,9 +182,27 @@ export interface GradleCliFlags {
   stacktrace: boolean;
   parallel: boolean;
   continueOnFailure: boolean;
+  dryRun?: boolean;
+  quiet?: boolean;
+  debug?: boolean;
+  refreshDependencies?: boolean;
+  scan?: boolean;
   showVersion?: boolean;
+  showHelp?: boolean;
+  daemonStatus?: boolean;
+  stopDaemon?: boolean;
   gradleVersion?: string;
   distributionType?: 'bin' | 'all';
+  excludedTasks?: string[];
+  taskDetailTarget?: string;
+  testFilter?: string;
+  dependencyInsightTarget?: string;
+  configurationFilter?: string;
+  showAllTasks?: boolean;
+  appArgs?: string;
+  initType?: string;
+  initDsl?: 'groovy' | 'kotlin';
+  jvmVersion?: number;
 }
 
 export interface BuildRunResult {
