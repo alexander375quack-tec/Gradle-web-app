@@ -60,6 +60,7 @@ export const FileExplorerSidebar: React.FC<FileExplorerSidebarProps> = ({
     'Build',
     'Verification',
     'Application',
+    'Build Setup',
     'Custom',
     'Help',
   ];

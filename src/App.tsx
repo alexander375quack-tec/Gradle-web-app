@@ -91,6 +91,15 @@ export default function App() {
     setCommandInput(rawCmd);
     try {
       const result = await gradleEngine.executeBuild(files, rawCmd, flags);
+      if (result.generatedFiles && result.generatedFiles.length > 0) {
+        setFiles((prev) => {
+          const map = new Map(prev.map((f) => [f.path, f]));
+          for (const gf of result.generatedFiles!) {
+            map.set(gf.path, gf);
+          }
+          return [...map.values()];
+        });
+      }
       setLatestRun(result);
       setBuildHistory((prev) => [result, ...prev.slice(0, 14)]);
       setCacheCount(gradleEngine.getCacheSize());

@@ -161,6 +161,9 @@ export interface GradleCliFlags {
   stacktrace: boolean;
   parallel: boolean;
   continueOnFailure: boolean;
+  showVersion?: boolean;
+  gradleVersion?: string;
+  distributionType?: 'bin' | 'all';
 }
 
 export interface BuildRunResult {
@@ -178,6 +181,7 @@ export interface BuildRunResult {
   testResults: TestCaseResult[];
   programOutput: string[];
   dependencyTree: DependencyTreeNode[];
+  generatedFiles?: ProjectFile[];
 }
 
 export interface CachedTaskEntry {

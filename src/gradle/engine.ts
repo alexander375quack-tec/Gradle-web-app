@@ -314,6 +314,17 @@ export class GradleBuildEngine {
       outputs: [],
     });
 
+    addNode({
+      id: ':wrapper',
+      name: 'wrapper',
+      module: '',
+      group: 'Build Setup',
+      description: 'Genera o actualiza los archivos de Gradle Wrapper (gradlew, gradlew.bat y gradle-wrapper.properties).',
+      dependsOn: [],
+      inputs: [],
+      outputs: ['gradle/wrapper/gradle-wrapper.properties', 'gradlew', 'gradlew.bat'],
+    });
+
     return nodes;
   }
 
@@ -330,7 +341,8 @@ export class GradleBuildEngine {
     const requestedTasks: string[] = [];
     const unknownFlags: string[] = [];
 
-    for (const token of tokens) {
+    for (let i = 0; i < tokens.length; i++) {
+      const token = tokens[i];
       if (token === './gradlew' || token === 'gradlew' || token === 'gradle') {
         continue;
       }
@@ -342,11 +354,22 @@ export class GradleBuildEngine {
       else if (token === '--stacktrace' || token === '-s') flags.stacktrace = true;
       else if (token === '--parallel') flags.parallel = true;
       else if (token === '--continue') flags.continueOnFailure = true;
-      else if (token.startsWith('-')) unknownFlags.push(token);
+      else if (token === '--version' || token === '-v') flags.showVersion = true;
+      else if (token.startsWith('--gradle-version=')) {
+        flags.gradleVersion = token.split('=')[1];
+      } else if (token === '--gradle-version' && tokens[i + 1]) {
+        flags.gradleVersion = tokens[++i];
+      } else if (token.startsWith('--distribution-type=')) {
+        const dist = token.split('=')[1];
+        if (dist === 'bin' || dist === 'all') flags.distributionType = dist;
+      } else if (token === '--distribution-type' && tokens[i + 1]) {
+        const dist = tokens[++i];
+        if (dist === 'bin' || dist === 'all') flags.distributionType = dist;
+      } else if (token.startsWith('-')) unknownFlags.push(token);
       else requestedTasks.push(token);
     }
 
-    if (requestedTasks.length === 0) {
+    if (requestedTasks.length === 0 && !flags.showVersion) {
       requestedTasks.push('build');
     }
 
@@ -370,6 +393,7 @@ export class GradleBuildEngine {
     const artifacts: BuildArtifact[] = [];
     const testResults: TestCaseResult[] = [];
     const programOutput: string[] = [];
+    const generatedFiles: ProjectFile[] = [];
 
     const addLog = (level: LogEntry['level'], text: string) => {
       logs.push({
@@ -380,13 +404,53 @@ export class GradleBuildEngine {
       });
     };
 
+    const parsed = this.parseProject(files);
+
+    // Handle `--version` / `-v`
+    if (flags.showVersion) {
+      const wrapperProps = files.find(
+        (f) => f.path === 'gradle/wrapper/gradle-wrapper.properties'
+      );
+      const distMatch = wrapperProps?.content.match(/gradle-([0-9.]+)-(?:bin|all)\.zip/);
+      const activeGradleVer = distMatch?.[1] ?? '8.11.1';
+      const activeJava = parsed.modules[0]?.javaVersion ?? 21;
+      const dslLabel =
+        parsed.modules.some((m) => m.dsl === 'kotlin') ? 'Kotlin 2.0.21' : 'Groovy 3.0.22';
+
+      addLog('OUTPUT', '');
+      addLog('OUTPUT', `------------------------------------------------------------`);
+      addLog('OUTPUT', `Gradle ${activeGradleVer}`);
+      addLog('OUTPUT', `------------------------------------------------------------`);
+      addLog('OUTPUT', '');
+      addLog('OUTPUT', `Wrapper activo: ${wrapperProps ? 'gradle/wrapper/gradle-wrapper.properties' : 'Integrado (Gradle Studio)'}`);
+      addLog('OUTPUT', `DSL / Script:   ${dslLabel}`);
+      addLog('OUTPUT', `JVM Toolchain:  Java ${activeJava}`);
+      addLog('OUTPUT', `Proyecto raíz:  ${parsed.rootProjectName}`);
+
+      return {
+        id: `build-${Date.now()}`,
+        command: rawCommand,
+        requestedTasks,
+        flags,
+        success: true,
+        startedAt: Date.now(),
+        totalDurationMs: Math.max(4, Math.round(performance.now() - runStart)),
+        tasks: [],
+        diagnostics: [],
+        logs,
+        artifacts: [],
+        testResults: [],
+        programOutput: [],
+        dependencyTree: this.buildDependencyTree(parsed),
+      };
+    }
+
     addLog('LIFECYCLE', `> Configure project`);
 
     if (unknownFlags.length > 0) {
       addLog('WARN', `Opciones no reconocidas ignoradas: ${unknownFlags.join(', ')}`);
     }
 
-    const parsed = this.parseProject(files);
     diagnostics.push(...parsed.settingsErrors);
     for (const mod of parsed.modules) {
       diagnostics.push(...mod.configErrors);
@@ -654,6 +718,74 @@ export class GradleBuildEngine {
           startOffsetMs,
           cacheKey,
           reason: 'Resolución del grafo de dependencias',
+          dependsOn: task.dependsOn,
+        });
+        continue;
+      }
+
+      // Handle :wrapper
+      if (task.name === 'wrapper') {
+        const gradleVer = flags.gradleVersion ?? '8.11.1';
+        const distType = flags.distributionType ?? 'bin';
+        const wrapperPropsContent = `distributionBase=GRADLE_USER_HOME
+distributionPath=wrapper/dists
+distributionUrl=https\\://services.gradle.org/distributions/gradle-${gradleVer}-${distType}.zip
+networkTimeout=10000
+validateDistributionUrl=true
+zipStoreBase=GRADLE_USER_HOME
+zipStorePath=wrapper/dists
+`;
+        const gradlewSh = `#!/bin/sh
+# Gradle Wrapper (${parsed.rootProjectName}) -> Gradle ${gradleVer}
+if [ -f "gradle/wrapper/gradle-wrapper.jar" ]; then
+  exec java -Xmx64m -Xms64m -jar "gradle/wrapper/gradle-wrapper.jar" "$@"
+elif command -v gradle >/dev/null 2>&1; then
+  exec gradle "$@"
+else
+  echo "Error: No se encontró gradle-wrapper.jar ni 'gradle' en PATH. Ejecuta 'gradle wrapper' para descargar el JAR del wrapper." >&2
+  exit 1
+fi
+`;
+        const gradlewBat = `@rem Gradle Wrapper (${parsed.rootProjectName}) -> Gradle ${gradleVer}
+@echo off
+if exist "gradle\\wrapper\\gradle-wrapper.jar" (
+  java -Xmx64m -Xms64m -jar "gradle\\wrapper\\gradle-wrapper.jar" %*
+) else (
+  gradle %*
+)
+`;
+        generatedFiles.push(
+          {
+            path: 'gradle/wrapper/gradle-wrapper.properties',
+            language: 'properties',
+            content: wrapperPropsContent,
+          },
+          {
+            path: 'gradlew',
+            language: 'text',
+            content: gradlewSh,
+          },
+          {
+            path: 'gradlew.bat',
+            language: 'text',
+            content: gradlewBat,
+          }
+        );
+
+        addLog('LIFECYCLE', `> Task ${task.id}`);
+        addLog('OUTPUT', `Gradle Wrapper configurado para Gradle ${gradleVer} (${distType}).`);
+        addLog('OUTPUT', `Actualizados: gradle/wrapper/gradle-wrapper.properties, gradlew, gradlew.bat`);
+
+        taskRecords.push({
+          taskId: task.id,
+          name: task.name,
+          module: task.module,
+          group: task.group,
+          outcome: 'EXECUTED',
+          durationMs: 11,
+          startOffsetMs,
+          cacheKey,
+          reason: `Wrapper actualizado a Gradle ${gradleVer}-${distType}`,
           dependsOn: task.dependsOn,
         });
         continue;
@@ -1375,6 +1507,7 @@ VersionName: ${mod.androidConfig?.versionName ?? mod.version}
       testResults,
       programOutput,
       dependencyTree,
+      generatedFiles: generatedFiles.length > 0 ? generatedFiles : undefined,
     };
   }
 
@@ -1414,13 +1547,15 @@ VersionName: ${mod.androidConfig?.versionName ?? mod.version}
 
   public async exportProjectZip(files: ProjectFile[], projectName: string): Promise<Blob> {
     const zip = new JSZip();
+    const filePaths = new Set(files.map((f) => f.path));
     for (const file of files) {
       zip.file(file.path, file.content);
     }
-    // Include real Gradle Wrapper metadata so the exported project runs locally with `gradle` / `./gradlew`
-    zip.file(
-      'gradle/wrapper/gradle-wrapper.properties',
-      `distributionBase=GRADLE_USER_HOME
+
+    if (!filePaths.has('gradle/wrapper/gradle-wrapper.properties')) {
+      zip.file(
+        'gradle/wrapper/gradle-wrapper.properties',
+        `distributionBase=GRADLE_USER_HOME
 distributionPath=wrapper/dists
 distributionUrl=https\\://services.gradle.org/distributions/gradle-8.11.1-bin.zip
 networkTimeout=10000
@@ -1428,21 +1563,34 @@ validateDistributionUrl=true
 zipStoreBase=GRADLE_USER_HOME
 zipStorePath=wrapper/dists
 `
-    );
-    zip.file(
-      'gradlew',
-      `#!/bin/sh
+      );
+    }
+    if (!filePaths.has('gradlew')) {
+      zip.file(
+        'gradlew',
+        `#!/bin/sh
 # Gradle Wrapper generado por Gradle Studio (${projectName})
-exec gradle "$@"
+if [ -f "gradle/wrapper/gradle-wrapper.jar" ]; then
+  exec java -Xmx64m -Xms64m -jar "gradle/wrapper/gradle-wrapper.jar" "$@"
+else
+  exec gradle "$@"
+fi
 `
-    );
-    zip.file(
-      'gradlew.bat',
-      `@rem Gradle Wrapper generado por Gradle Studio (${projectName})
+      );
+    }
+    if (!filePaths.has('gradlew.bat')) {
+      zip.file(
+        'gradlew.bat',
+        `@rem Gradle Wrapper generado por Gradle Studio (${projectName})
 @echo off
-gradle %*
+if exist "gradle\\wrapper\\gradle-wrapper.jar" (
+  java -Xmx64m -Xms64m -jar "gradle\\wrapper\\gradle-wrapper.jar" %*
+) else (
+  gradle %*
+)
 `
-    );
+      );
+    }
 
     return zip.generateAsync({ type: 'blob' });
   }
