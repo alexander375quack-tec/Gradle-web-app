@@ -1,0 +1,6 @@
+{
+  "name": "Gradle Studio",
+  "description": "Entorno web para configurar, compilar y ejecutar proyectos Gradle con caché incremental, grafo de tareas y búsqueda en Maven Central.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
