@@ -6,6 +6,7 @@ import {
   generateClassDisassembly,
   runMainEntry,
 } from './javaKotlinCompiler';
+import { ANDROID_WORKFLOW_PATH, generateAndroidWorkflowYaml } from './workflows';
 import {
   BuildArtifact,
   BuildRunResult,
@@ -3429,45 +3430,8 @@ Estado: ${buildFailed ? 'FAILED' : 'SUCCESSFUL'}
       zip.file(file.path, file.content);
     }
 
-    if (options?.includeAndroidCi && !filePaths.has('.github/workflows/build-android-apk.yml')) {
-      zip.file(
-        '.github/workflows/build-android-apk.yml',
-        `name: Compilar APK Debug Android
-
-on:
-  push:
-    branches: [ main, master ]
-  workflow_dispatch:
-
-jobs:
-  build-apk:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout proyecto
-        uses: actions/checkout@v4
-
-      - name: Configurar JDK 17
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '17'
-
-      - name: Configurar Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Dar permisos a gradlew
-        run: chmod +x gradlew || true
-
-      - name: Compilar APK Debug real (aapt2 + d8 + apksigner)
-        run: ./gradlew assembleDebug || gradle assembleDebug
-
-      - name: Subir APK instalable
-        uses: actions/upload-artifact@v4
-        with:
-          name: app-debug-apk
-          path: "**/build/outputs/apk/debug/*.apk"
-`
-      );
+    if (options?.includeAndroidCi && !filePaths.has(ANDROID_WORKFLOW_PATH)) {
+      zip.file(ANDROID_WORKFLOW_PATH, generateAndroidWorkflowYaml(projectName));
     }
 
     if (!filePaths.has('gradle/wrapper/gradle-wrapper.properties')) {

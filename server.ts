@@ -1,11 +1,23 @@
 import 'dotenv/config';
 import { execFile } from 'child_process';
+import cookieParser from 'cookie-parser';
 import express from 'express';
 import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { promisify } from 'util';
+import {
+  consumeOAuthState,
+  createOAuthState,
+  createSession,
+  destroySession,
+  getRedirectUri,
+  getSession,
+  isAllowedRequestOrigin,
+  renderOAuthCallbackHtml,
+  resolveAppBaseUrl,
+} from './server/oauthHelpers.ts';
 
 const execFileAsync = promisify(execFile);
 const __filename = fileURLToPath(import.meta.url);
@@ -98,9 +110,753 @@ interface MavenDoc {
   versionCount?: number;
 }
 
+const GITHUB_OWNER_RE = /^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,38})$/;
+const GITHUB_REPO_RE = /^[a-zA-Z0-9._-]{1,100}$/;
+const GITHUB_BRANCH_RE = /^[a-zA-Z0-9._/-]{1,80}$/;
+
+function isSafeBranchName(branch: string): boolean {
+  if (!GITHUB_BRANCH_RE.test(branch)) return false;
+  if (branch.startsWith('/') || branch.endsWith('/') || branch.includes('..') || branch.includes('//')) {
+    return false;
+  }
+  return true;
+}
+
+function githubHeaders(accessToken: string): Record<string, string> {
+  return {
+    Accept: 'application/vnd.github+json',
+    Authorization: `Bearer ${accessToken}`,
+    'X-GitHub-Api-Version': '2022-11-28',
+    'User-Agent': 'Gradle-Studio/1.0',
+  };
+}
+
+async function githubFetchJson<T>(
+  url: string,
+  accessToken: string,
+  init?: RequestInit
+): Promise<{ ok: boolean; status: number; data: T }> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 15000);
+  try {
+    const resp = await fetch(url, {
+      ...init,
+      signal: controller.signal,
+      headers: {
+        ...githubHeaders(accessToken),
+        ...(init?.headers ?? {}),
+      },
+    });
+    const data = (await resp.json().catch(() => ({}))) as T;
+    return { ok: resp.ok, status: resp.status, data };
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
 async function startServer() {
   const app = express();
+  app.set('trust proxy', 1);
+  app.use(cookieParser());
   app.use(express.json({ limit: '12mb' }));
+
+  // GitHub OAuth 2.0 status
+  app.get('/api/auth/status', async (req, res) => {
+    const clientId = (process.env.GITHUB_CLIENT_ID ?? '').trim();
+    const clientSecret = (process.env.GITHUB_CLIENT_SECRET ?? '').trim();
+    const configured = Boolean(clientId && clientSecret);
+    const redirectUri = getRedirectUri('/auth/callback', req);
+
+    const session = getSession(req);
+    if (!session) {
+      res.json({ connected: false, configured, redirectUri, user: null });
+      return;
+    }
+
+    try {
+      const gh = await githubFetchJson<{
+        login?: string;
+        name?: string | null;
+        avatar_url?: string;
+        html_url?: string;
+      }>('https://api.github.com/user', session.entry.accessToken);
+
+      if (!gh.ok || !gh.data.login) {
+        destroySession(req, res);
+        res.json({ connected: false, configured, redirectUri, user: null });
+        return;
+      }
+
+      res.json({
+        connected: true,
+        configured,
+        redirectUri,
+        scope: session.entry.scope,
+        user: {
+          login: gh.data.login,
+          name: gh.data.name ?? gh.data.login,
+          avatarUrl: gh.data.avatar_url ?? '',
+          htmlUrl: gh.data.html_url ?? `https://github.com/${gh.data.login}`,
+        },
+      });
+    } catch {
+      res.json({
+        connected: true,
+        configured,
+        redirectUri,
+        scope: session.entry.scope,
+        user: {
+          login: session.entry.login,
+          name: session.entry.login,
+          avatarUrl: '',
+          htmlUrl: `https://github.com/${session.entry.login}`,
+        },
+      });
+    }
+  });
+
+  // GitHub OAuth 2.0 authorization URL generator
+  app.get('/api/auth/url', (req, res) => {
+    const clientId = (process.env.GITHUB_CLIENT_ID ?? '').trim();
+    const clientSecret = (process.env.GITHUB_CLIENT_SECRET ?? '').trim();
+    const redirectUri = getRedirectUri('/auth/callback', req);
+
+    if (!clientId || !clientSecret) {
+      res.status(400).json({
+        error:
+          'GITHUB_CLIENT_ID y GITHUB_CLIENT_SECRET no están configurados en las variables secretas de la app.',
+        configured: false,
+        redirectUri,
+      });
+      return;
+    }
+
+    const state = createOAuthState(res);
+    const authUrl = new URL('https://github.com/login/oauth/authorize');
+    authUrl.searchParams.set('client_id', clientId);
+    authUrl.searchParams.set('redirect_uri', redirectUri);
+    authUrl.searchParams.set('scope', 'read:user repo workflow');
+    authUrl.searchParams.set('state', state);
+
+    res.json({
+      url: authUrl.toString(),
+      redirectUri,
+    });
+  });
+
+  // GitHub OAuth 2.0 callback handler
+  app.get(['/auth/callback', '/auth/callback/'], async (req, res) => {
+    const openerOrigin = resolveAppBaseUrl(req);
+    const oauthError = typeof req.query.error === 'string' ? req.query.error : '';
+    const oauthErrorDesc =
+      typeof req.query.error_description === 'string'
+        ? req.query.error_description
+        : '';
+
+    if (oauthError) {
+      res.status(400).send(
+        renderOAuthCallbackHtml({
+          status: 'error',
+          message: oauthErrorDesc || `GitHub rechazó la autorización (${oauthError}).`,
+          openerOrigin,
+        })
+      );
+      return;
+    }
+
+    const code = typeof req.query.code === 'string' ? req.query.code : '';
+    const state = typeof req.query.state === 'string' ? req.query.state : '';
+
+    if (!consumeOAuthState(req, res, state)) {
+      res.status(400).send(
+        renderOAuthCallbackHtml({
+          status: 'error',
+          message: 'Estado OAuth inválido o expirado. Vuelve a intentar conectar GitHub.',
+          openerOrigin,
+        })
+      );
+      return;
+    }
+
+    const clientId = (process.env.GITHUB_CLIENT_ID ?? '').trim();
+    const clientSecret = (process.env.GITHUB_CLIENT_SECRET ?? '').trim();
+    if (!code || !clientId || !clientSecret) {
+      res.status(400).send(
+        renderOAuthCallbackHtml({
+          status: 'error',
+          message: 'Falta el código de autorización o la configuración de GitHub OAuth.',
+          openerOrigin,
+        })
+      );
+      return;
+    }
+
+    try {
+      const redirectUri = getRedirectUri('/auth/callback', req);
+      const tokenController = new AbortController();
+      const tokenTimeout = setTimeout(() => tokenController.abort(), 12000);
+      let tokenData: {
+        access_token?: string;
+        scope?: string;
+        error?: string;
+        error_description?: string;
+      } = {};
+
+      try {
+        const tokenResp = await fetch('https://github.com/login/oauth/access_token', {
+          method: 'POST',
+          signal: tokenController.signal,
+          headers: {
+            Accept: 'application/json',
+            'Content-Type': 'application/json',
+            'User-Agent': 'Gradle-Studio/1.0',
+          },
+          body: JSON.stringify({
+            client_id: clientId,
+            client_secret: clientSecret,
+            code,
+            redirect_uri: redirectUri,
+          }),
+        });
+        tokenData = (await tokenResp.json().catch(() => ({}))) as typeof tokenData;
+      } finally {
+        clearTimeout(tokenTimeout);
+      }
+
+      if (!tokenData.access_token) {
+        res.status(500).send(
+          renderOAuthCallbackHtml({
+            status: 'error',
+            message:
+              tokenData.error_description ||
+              tokenData.error ||
+              'No se pudo intercambiar el código por un token de GitHub.',
+            openerOrigin,
+          })
+        );
+        return;
+      }
+
+      const userResp = await githubFetchJson<{ login?: string }>(
+        'https://api.github.com/user',
+        tokenData.access_token
+      );
+      const login = userResp.ok && userResp.data.login ? userResp.data.login : 'github-user';
+
+      createSession(res, {
+        accessToken: tokenData.access_token,
+        scope: tokenData.scope ?? 'read:user repo workflow',
+        login,
+      });
+
+      res.status(200).send(
+        renderOAuthCallbackHtml({
+          status: 'success',
+          message: `Cuenta @${login} conectada correctamente. Ya puedes sincronizar código y workflows.`,
+          openerOrigin,
+        })
+      );
+    } catch {
+      res.status(500).send(
+        renderOAuthCallbackHtml({
+          status: 'error',
+          message: 'Error inesperado al completar la autenticación con GitHub.',
+          openerOrigin,
+        })
+      );
+    }
+  });
+
+  // Disconnect GitHub session
+  app.post('/api/auth/logout', (req, res) => {
+    if (!isAllowedRequestOrigin(req)) {
+      res.status(403).json({ error: 'Origen de solicitud no permitido.' });
+      return;
+    }
+    destroySession(req, res);
+    res.json({ ok: true });
+  });
+
+  // List authenticated user's GitHub repositories
+  app.get('/api/github/repos', async (req, res) => {
+    const session = getSession(req);
+    if (!session) {
+      res.status(401).json({ error: 'Debes conectar tu cuenta de GitHub primero.' });
+      return;
+    }
+
+    try {
+      const gh = await githubFetchJson<
+        Array<{
+          id: number;
+          name: string;
+          full_name: string;
+          private: boolean;
+          default_branch: string;
+          html_url: string;
+          owner?: { login?: string };
+        }>
+      >(
+        'https://api.github.com/user/repos?sort=updated&per_page=50&affiliation=owner,collaborator',
+        session.entry.accessToken
+      );
+
+      if (!gh.ok || !Array.isArray(gh.data)) {
+        res.status(gh.status || 502).json({
+          error: 'No se pudieron obtener los repositorios desde GitHub.',
+          repos: [],
+        });
+        return;
+      }
+
+      const repos = gh.data.map((r) => ({
+        id: r.id,
+        name: r.name,
+        owner: r.owner?.login ?? r.full_name.split('/')[0] ?? '',
+        fullName: r.full_name,
+        private: Boolean(r.private),
+        defaultBranch: r.default_branch || 'main',
+        htmlUrl: r.html_url,
+      }));
+
+      res.json({ repos });
+    } catch {
+      res.status(504).json({ error: 'Error de red al consultar GitHub.', repos: [] });
+    }
+  });
+
+  // Push project files + .github/workflows/*.yml atomically to GitHub
+  app.post('/api/github/push', async (req, res) => {
+    if (!isAllowedRequestOrigin(req)) {
+      res.status(403).json({ error: 'Origen de solicitud no permitido.' });
+      return;
+    }
+
+    const session = getSession(req);
+    if (!session) {
+      res.status(401).json({ error: 'Debes conectar tu cuenta de GitHub primero.' });
+      return;
+    }
+
+    const body = req.body as {
+      mode?: unknown;
+      owner?: unknown;
+      repo?: unknown;
+      newRepoName?: unknown;
+      newRepoPrivate?: unknown;
+      newRepoDescription?: unknown;
+      branch?: unknown;
+      commitMessage?: unknown;
+      files?: unknown;
+    };
+
+    if (!Array.isArray(body.files) || body.files.length === 0 || body.files.length > 600) {
+      res.status(400).json({ error: 'Se requiere una lista válida de archivos del proyecto.' });
+      return;
+    }
+
+    const sanitizedFiles: Array<{ path: string; content: string }> = [];
+    let totalBytes = 0;
+    for (const item of body.files) {
+      if (!item || typeof item !== 'object') {
+        res.status(400).json({ error: 'Formato de archivo inválido.' });
+        return;
+      }
+      const rawPath = (item as { path?: unknown }).path;
+      const rawContent = (item as { content?: unknown }).content;
+      if (typeof rawPath !== 'string' || typeof rawContent !== 'string' || rawPath.includes('\0')) {
+        res.status(400).json({ error: 'Ruta o contenido de archivo inválido.' });
+        return;
+      }
+      const cleanRel = rawPath.replace(/\\/g, '/').replace(/^\/+/, '');
+      if (!cleanRel || cleanRel.split('/').includes('..') || cleanRel.startsWith('.git/')) {
+        res.status(400).json({ error: `Ruta no permitida: '${rawPath}'.` });
+        return;
+      }
+      totalBytes += Buffer.byteLength(rawContent, 'utf8');
+      if (totalBytes > 10 * 1024 * 1024) {
+        res.status(413).json({ error: 'El proyecto excede el límite de 10 MB.' });
+        return;
+      }
+      sanitizedFiles.push({ path: cleanRel, content: rawContent });
+    }
+
+    const commitMessage =
+      typeof body.commitMessage === 'string' && body.commitMessage.trim()
+        ? body.commitMessage.trim().slice(0, 200)
+        : 'Sincronizar proyecto Gradle y workflows de GitHub Actions';
+
+    let targetOwner = '';
+    let targetRepo = '';
+    let targetBranch =
+      typeof body.branch === 'string' && body.branch.trim()
+        ? body.branch.trim()
+        : 'main';
+
+    if (!isSafeBranchName(targetBranch)) {
+      res.status(400).json({ error: 'Nombre de rama inválido.' });
+      return;
+    }
+
+    const token = session.entry.accessToken;
+
+    try {
+      if (body.mode === 'create') {
+        const rawNewName =
+          typeof body.newRepoName === 'string' ? body.newRepoName.trim() : '';
+        if (!GITHUB_REPO_RE.test(rawNewName)) {
+          res.status(400).json({
+            error:
+              'Nombre de repositorio inválido. Usa solo letras, números, puntos, guiones o guiones bajos.',
+          });
+          return;
+        }
+        const description =
+          typeof body.newRepoDescription === 'string'
+            ? body.newRepoDescription.trim().slice(0, 200)
+            : 'Proyecto Gradle sincronizado desde Gradle Studio';
+
+        const createResp = await githubFetchJson<{
+          name?: string;
+          full_name?: string;
+          default_branch?: string;
+          owner?: { login?: string };
+          message?: string;
+        }>('https://api.github.com/user/repos', token, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            name: rawNewName,
+            description,
+            private: Boolean(body.newRepoPrivate),
+            auto_init: true,
+          }),
+        });
+
+        if (!createResp.ok || !createResp.data.name) {
+          res.status(createResp.status || 422).json({
+            error:
+              createResp.data.message ||
+              'No se pudo crear el repositorio en GitHub.',
+          });
+          return;
+        }
+
+        targetOwner = createResp.data.owner?.login ?? session.entry.login;
+        targetRepo = createResp.data.name;
+        if (createResp.data.default_branch) {
+          targetBranch = createResp.data.default_branch;
+        }
+      } else {
+        targetOwner = typeof body.owner === 'string' ? body.owner.trim() : '';
+        targetRepo = typeof body.repo === 'string' ? body.repo.trim() : '';
+        if (!GITHUB_OWNER_RE.test(targetOwner) || !GITHUB_REPO_RE.test(targetRepo)) {
+          res.status(400).json({ error: 'Propietario o repositorio inválido.' });
+          return;
+        }
+      }
+
+      const encodedOwner = encodeURIComponent(targetOwner);
+      const encodedRepo = encodeURIComponent(targetRepo);
+      const repoApiBase = `https://api.github.com/repos/${encodedOwner}/${encodedRepo}`;
+
+      // Resolve branch HEAD commit SHA (initializing empty repos or creating branch if needed)
+      let refResp = await githubFetchJson<{
+        object?: { sha?: string };
+        message?: string;
+      }>(`${repoApiBase}/git/ref/heads/${encodeURIComponent(targetBranch)}`, token);
+
+      if (!refResp.ok || !refResp.data.object?.sha) {
+        const repoInfo = await githubFetchJson<{
+          default_branch?: string;
+          message?: string;
+        }>(repoApiBase, token);
+
+        const fallbackBranch = repoInfo.data.default_branch || targetBranch;
+        const fallbackRef = await githubFetchJson<{ object?: { sha?: string } }>(
+          `${repoApiBase}/git/ref/heads/${encodeURIComponent(fallbackBranch)}`,
+          token
+        );
+
+        if (fallbackRef.ok && fallbackRef.data.object?.sha) {
+          // Create the requested branch from the repo's default branch
+          const createBranchResp = await githubFetchJson<{
+            object?: { sha?: string };
+            message?: string;
+          }>(`${repoApiBase}/git/refs`, token, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              ref: `refs/heads/${targetBranch}`,
+              sha: fallbackRef.data.object.sha,
+            }),
+          });
+          if (!createBranchResp.ok || !createBranchResp.data.object?.sha) {
+            res.status(createBranchResp.status || 422).json({
+              error:
+                createBranchResp.data.message ||
+                `No se pudo crear la rama '${targetBranch}' en GitHub.`,
+            });
+            return;
+          }
+          refResp = createBranchResp;
+        } else {
+          // Repository is completely empty: seed initial README.md via Contents API
+          const existingReadme = sanitizedFiles.find(
+            (f) => f.path.toLowerCase() === 'readme.md'
+          );
+          const seedContent =
+            existingReadme?.content ??
+            `# ${targetRepo}\n\nProyecto Gradle con compilación automática en GitHub Actions.\n`;
+          const seedResp = await githubFetchJson<{
+            commit?: { sha?: string };
+            message?: string;
+          }>(`${repoApiBase}/contents/README.md`, token, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              message: 'chore: inicializar repositorio',
+              content: Buffer.from(seedContent, 'utf8').toString('base64'),
+              branch: targetBranch,
+            }),
+          });
+
+          if (!seedResp.ok) {
+            res.status(seedResp.status || 422).json({
+              error:
+                seedResp.data.message ||
+                'No se pudo inicializar el repositorio vacío en GitHub.',
+            });
+            return;
+          }
+
+          refResp = await githubFetchJson<{ object?: { sha?: string }; message?: string }>(
+            `${repoApiBase}/git/ref/heads/${encodeURIComponent(targetBranch)}`,
+            token
+          );
+        }
+      }
+
+      const baseCommitSha = refResp.data.object?.sha;
+      if (!baseCommitSha) {
+        res.status(422).json({
+          error: 'No se pudo obtener la referencia de commit base del repositorio.',
+        });
+        return;
+      }
+
+      const commitResp = await githubFetchJson<{
+        tree?: { sha?: string };
+        message?: string;
+      }>(`${repoApiBase}/git/commits/${baseCommitSha}`, token);
+
+      const baseTreeSha = commitResp.data.tree?.sha;
+      if (!commitResp.ok || !baseTreeSha) {
+        res.status(commitResp.status || 422).json({
+          error:
+            commitResp.data.message ||
+            'No se pudo leer el árbol del commit base en GitHub.',
+        });
+        return;
+      }
+
+      // Create Git blobs in bounded batches
+      const blobEntries: Array<{
+        path: string;
+        mode: '100644' | '100755';
+        type: 'blob';
+        sha: string;
+      }> = [];
+
+      const BATCH_SIZE = 8;
+      for (let i = 0; i < sanitizedFiles.length; i += BATCH_SIZE) {
+        const batch = sanitizedFiles.slice(i, i + BATCH_SIZE);
+        const created = await Promise.all(
+          batch.map(async (file) => {
+            const blobResp = await githubFetchJson<{ sha?: string; message?: string }>(
+              `${repoApiBase}/git/blobs`,
+              token,
+              {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  content: Buffer.from(file.content, 'utf8').toString('base64'),
+                  encoding: 'base64',
+                }),
+              }
+            );
+            if (!blobResp.ok || !blobResp.data.sha) {
+              throw new Error(
+                blobResp.data.message || `Error al subir archivo '${file.path}'.`
+              );
+            }
+            return {
+              path: file.path,
+              mode: (file.path === 'gradlew' ? '100755' : '100644') as '100644' | '100755',
+              type: 'blob' as const,
+              sha: blobResp.data.sha,
+            };
+          })
+        );
+        blobEntries.push(...created);
+      }
+
+      const treeResp = await githubFetchJson<{ sha?: string; message?: string }>(
+        `${repoApiBase}/git/trees`,
+        token,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            base_tree: baseTreeSha,
+            tree: blobEntries,
+          }),
+        }
+      );
+
+      if (!treeResp.ok || !treeResp.data.sha) {
+        res.status(treeResp.status || 422).json({
+          error:
+            treeResp.data.message || 'No se pudo construir el árbol Git en GitHub.',
+        });
+        return;
+      }
+
+      const newCommitResp = await githubFetchJson<{
+        sha?: string;
+        html_url?: string;
+        message?: string;
+      }>(`${repoApiBase}/git/commits`, token, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          message: commitMessage,
+          tree: treeResp.data.sha,
+          parents: [baseCommitSha],
+        }),
+      });
+
+      if (!newCommitResp.ok || !newCommitResp.data.sha) {
+        res.status(newCommitResp.status || 422).json({
+          error:
+            newCommitResp.data.message || 'No se pudo crear el commit en GitHub.',
+        });
+        return;
+      }
+
+      const patchRefResp = await githubFetchJson<{ message?: string }>(
+        `${repoApiBase}/git/refs/heads/${encodeURIComponent(targetBranch)}`,
+        token,
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            sha: newCommitResp.data.sha,
+            force: false,
+          }),
+        }
+      );
+
+      if (!patchRefResp.ok) {
+        const msg = patchRefResp.data.message || 'No se pudo actualizar la rama en GitHub.';
+        const workflowHint = msg.toLowerCase().includes('workflow')
+          ? ' Verifica que tu conexión OAuth tenga el permiso (scope) workflow habilitado.'
+          : '';
+        res.status(patchRefResp.status || 422).json({
+          error: `${msg}${workflowHint}`,
+        });
+        return;
+      }
+
+      const pushedWorkflows = sanitizedFiles
+        .map((f) => f.path)
+        .filter((p) => p.startsWith('.github/workflows/'));
+
+      res.json({
+        ok: true,
+        owner: targetOwner,
+        repo: targetRepo,
+        repoFullName: `${targetOwner}/${targetRepo}`,
+        branch: targetBranch,
+        commitSha: newCommitResp.data.sha,
+        commitUrl:
+          newCommitResp.data.html_url ||
+          `https://github.com/${targetOwner}/${targetRepo}/commit/${newCommitResp.data.sha}`,
+        actionsUrl: `https://github.com/${targetOwner}/${targetRepo}/actions`,
+        repoUrl: `https://github.com/${targetOwner}/${targetRepo}`,
+        pushedCount: sanitizedFiles.length,
+        pushedWorkflows,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : 'No se pudo completar el push hacia GitHub.',
+      });
+    }
+  });
+
+  // Fetch recent GitHub Actions workflow runs for a repository
+  app.get('/api/github/workflows', async (req, res) => {
+    const session = getSession(req);
+    if (!session) {
+      res.status(401).json({ error: 'Debes conectar tu cuenta de GitHub primero.' });
+      return;
+    }
+
+    const owner = String(req.query.owner ?? '').trim();
+    const repo = String(req.query.repo ?? '').trim();
+    if (!GITHUB_OWNER_RE.test(owner) || !GITHUB_REPO_RE.test(repo)) {
+      res.status(400).json({ error: 'Parámetros owner o repo inválidos.' });
+      return;
+    }
+
+    try {
+      const url = `https://api.github.com/repos/${encodeURIComponent(
+        owner
+      )}/${encodeURIComponent(repo)}/actions/runs?per_page=8`;
+      const gh = await githubFetchJson<{
+        workflow_runs?: Array<{
+          id: number;
+          name?: string;
+          status?: string;
+          conclusion?: string | null;
+          event?: string;
+          head_branch?: string;
+          html_url?: string;
+          created_at?: string;
+        }>;
+        message?: string;
+      }>(url, session.entry.accessToken);
+
+      if (!gh.ok) {
+        res.status(gh.status || 502).json({
+          error: gh.data.message || 'No se pudieron consultar los workflows en GitHub.',
+          runs: [],
+        });
+        return;
+      }
+
+      const runs = (gh.data.workflow_runs ?? []).map((r) => ({
+        id: r.id,
+        name: r.name ?? 'Workflow',
+        status: r.status ?? 'unknown',
+        conclusion: r.conclusion ?? null,
+        event: r.event ?? 'push',
+        headBranch: r.head_branch ?? 'main',
+        htmlUrl: r.html_url ?? `https://github.com/${owner}/${repo}/actions`,
+        createdAt: r.created_at ?? '',
+      }));
+
+      res.json({ runs });
+    } catch {
+      res.status(504).json({
+        error: 'Tiempo de espera agotado al consultar GitHub Actions.',
+        runs: [],
+      });
+    }
+  });
 
   // Real Maven Central Search API proxy
   app.get('/api/maven/search', async (req, res) => {

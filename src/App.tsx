@@ -6,6 +6,7 @@ import { ArtifactsView, RemoteCompilerStatus } from './components/ArtifactsView'
 import { CodeEditorPane } from './components/CodeEditorPane';
 import { DependenciesView } from './components/DependenciesView';
 import { FileExplorerSidebar } from './components/FileExplorerSidebar';
+import { GitHubPanel } from './components/GitHubPanel';
 import { GradleConsolePane } from './components/GradleConsolePane';
 import { TaskDagView } from './components/TaskDagView';
 import { insertDependencyIntoBuildGradle } from './gradle/dslParser';
@@ -19,8 +20,19 @@ import {
   GradleCliFlags,
   ProjectFile,
 } from './gradle/types';
+import {
+  detectIsAndroidProject,
+  ensureGradleWrapperForRemoteCi,
+  ensureWorkflowFiles,
+} from './gradle/workflows';
 
-type WorkspaceView = 'editor' | 'dag' | 'dependencies' | 'artifacts' | 'emulator';
+type WorkspaceView =
+  | 'editor'
+  | 'dag'
+  | 'dependencies'
+  | 'artifacts'
+  | 'emulator'
+  | 'github';
 
 function inferLanguage(path: string): FileLanguage {
   if (path.endsWith('.gradle')) return 'gradle';
@@ -37,9 +49,13 @@ export default function App() {
   const [activeTemplateId, setActiveTemplateId] = useState<string>(
     PROJECT_TEMPLATES[0].id
   );
-  const [files, setFiles] = useState<ProjectFile[]>(() =>
-    PROJECT_TEMPLATES[0].files.map((f) => ({ ...f }))
-  );
+  const [autoWorkflows, setAutoWorkflows] = useState<boolean>(true);
+  const [files, setFiles] = useState<ProjectFile[]>(() => {
+    const initialFiles = PROJECT_TEMPLATES[0].files.map((f) => ({ ...f }));
+    const parsedInitial = gradleEngine.parseProject(initialFiles);
+    const initialIsAndroid = detectIsAndroidProject(parsedInitial, initialFiles);
+    return ensureWorkflowFiles(initialFiles, parsedInitial, initialIsAndroid).files;
+  });
   const [activeFilePath, setActiveFilePath] = useState<string>('build.gradle');
   const [commandInput, setCommandInput] = useState<string>('./gradlew build');
   const [flags, setFlags] = useState<GradleCliFlags>({
@@ -69,12 +85,7 @@ export default function App() {
 
   const parsedProject = useMemo(() => gradleEngine.parseProject(files), [files]);
   const isAndroidProject = useMemo(
-    () =>
-      parsedProject.modules.some(
-        (m) =>
-          Boolean(m.androidConfig) ||
-          m.plugins.some((p) => p.id.toLowerCase().includes('android'))
-      ) || files.some((f) => f.path.endsWith('src/main/AndroidManifest.xml')),
+    () => detectIsAndroidProject(parsedProject, files),
     [parsedProject, files]
   );
   const taskGraph = useMemo(
@@ -163,13 +174,27 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  const applyAutoWorkflowsIfEnabled = (
+    targetFiles: ProjectFile[],
+    force = false
+  ): ProjectFile[] => {
+    if (!autoWorkflows && !force) return targetFiles;
+    const parsed = gradleEngine.parseProject(targetFiles);
+    const isAndroid = detectIsAndroidProject(parsed, targetFiles);
+    return ensureWorkflowFiles(targetFiles, parsed, isAndroid, {
+      forceRegenerate: force,
+    }).files;
+  };
+
   const handleSelectTemplate = (templateId: string) => {
     const tpl = PROJECT_TEMPLATES.find((t) => t.id === templateId);
     if (!tpl) return;
     gradleEngine.clearCache();
     setCacheCount(0);
     setActiveTemplateId(tpl.id);
-    const cloned = tpl.files.map((f) => ({ ...f }));
+    const cloned = applyAutoWorkflowsIfEnabled(
+      tpl.files.map((f) => ({ ...f }))
+    );
     setFiles(cloned);
     const preferred =
       cloned.find((f) => f.path.endsWith('build.gradle.kts'))?.path ??
@@ -299,8 +324,9 @@ export default function App() {
   };
 
   const applyImportedProject = (importedRaw: ProjectFile[]) => {
-    const imported = normalizeImportedPaths(importedRaw);
-    if (imported.length === 0) return;
+    const normalized = normalizeImportedPaths(importedRaw);
+    if (normalized.length === 0) return;
+    const imported = applyAutoWorkflowsIfEnabled(normalized);
     gradleEngine.clearCache();
     setCacheCount(0);
     setFiles(imported);
@@ -477,6 +503,28 @@ export default function App() {
     setActiveView('editor');
   };
 
+  const handleEnsureWorkflowNow = (forceRegenerate = false): ProjectFile[] => {
+    const result = ensureWorkflowFiles(files, parsedProject, isAndroidProject, {
+      forceRegenerate,
+    });
+    if (result.addedPaths.length > 0 || forceRegenerate) {
+      setFiles(result.files);
+    }
+    return result.files;
+  };
+
+  const handleToggleAutoWorkflows = (enabled: boolean) => {
+    setAutoWorkflows(enabled);
+    if (enabled) {
+      handleEnsureWorkflowNow(false);
+    }
+  };
+
+  const handlePushFilesPreparation = (): ProjectFile[] => {
+    const ensured = handleEnsureWorkflowNow(false);
+    return ensureGradleWrapperForRemoteCi(ensured, parsedProject.rootProjectName);
+  };
+
   const activeFile = files.find((f) => f.path === activeFilePath);
 
   const navItems: Array<{ id: WorkspaceView; label: string }> = [
@@ -485,6 +533,7 @@ export default function App() {
     { id: 'dependencies', label: 'Dependencias' },
     { id: 'artifacts', label: 'Artefactos' },
     { id: 'emulator', label: 'Android Studio' },
+    { id: 'github', label: 'GitHub' },
   ];
 
   return (
@@ -673,6 +722,7 @@ export default function App() {
               onOpenNativeStructure={handleOpenNativeStructure}
               onDownloadRemoteServer={() => void handleDownloadRemoteServer()}
               onRunRemoteBuild={(t) => void handleRunRemoteBuild(t)}
+              onOpenGitHub={() => setActiveView('github')}
               remoteStatus={remoteStatus}
               isRemoteBuilding={isRemoteBuilding}
               remoteLogs={remoteLogs}
@@ -695,6 +745,22 @@ export default function App() {
                 }
               }}
               onSwitchToAndroidTemplate={() => handleSelectTemplate('android-app')}
+            />
+          )}
+
+          {activeView === 'github' && (
+            <GitHubPanel
+              files={files}
+              projectName={parsedProject.rootProjectName}
+              isAndroid={isAndroidProject}
+              autoWorkflows={autoWorkflows}
+              onToggleAutoWorkflows={handleToggleAutoWorkflows}
+              onEnsureWorkflowNow={handleEnsureWorkflowNow}
+              onPushFilesPreparation={handlePushFilesPreparation}
+              onOpenFileInEditor={(path) => {
+                setActiveFilePath(path);
+                setActiveView('editor');
+              }}
             />
           )}
         </main>

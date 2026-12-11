@@ -6,6 +6,7 @@ import {
   Download,
   FileCode2,
   FileText,
+  GitBranch,
   Package,
   Play,
   Server,
@@ -28,6 +29,7 @@ interface ArtifactsViewProps {
   onOpenNativeStructure: () => void;
   onDownloadRemoteServer: () => void;
   onRunRemoteBuild: (task: 'assembleDebug' | 'build' | 'jar') => void;
+  onOpenGitHub: () => void;
   remoteStatus: RemoteCompilerStatus | null;
   isRemoteBuilding: boolean;
   remoteLogs: string[];
@@ -60,6 +62,7 @@ export const ArtifactsView: React.FC<ArtifactsViewProps> = ({
   onOpenNativeStructure,
   onDownloadRemoteServer,
   onRunRemoteBuild,
+  onOpenGitHub,
   remoteStatus,
   isRemoteBuilding,
   remoteLogs,
@@ -268,6 +271,14 @@ export const ArtifactsView: React.FC<ArtifactsViewProps> = ({
                       >
                         <Download className="w-3.5 h-3.5" aria-hidden="true" />
                         Exportar ZIP + GitHub Actions (APK real)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={onOpenGitHub}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100 font-medium hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+                      >
+                        <GitBranch className="w-3.5 h-3.5" aria-hidden="true" />
+                        Subir a GitHub + Workflows
                       </button>
                     </div>
                   </div>
