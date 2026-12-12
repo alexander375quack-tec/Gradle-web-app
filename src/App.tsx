@@ -1,6 +1,17 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import JSZip from 'jszip';
-import { Moon, Play, Sun } from 'lucide-react';
+import {
+  Archive,
+  Code2,
+  FolderTree,
+  GitBranch,
+  GitFork,
+  Moon,
+  Package,
+  Play,
+  Smartphone,
+  Sun,
+} from 'lucide-react';
 import { AndroidStudioEmulatorView } from './components/AndroidStudioEmulatorView';
 import { ArtifactsView, RemoteCompilerStatus } from './components/ArtifactsView';
 import { CodeEditorPane } from './components/CodeEditorPane';
@@ -8,6 +19,7 @@ import { DependenciesView } from './components/DependenciesView';
 import { FileExplorerSidebar } from './components/FileExplorerSidebar';
 import { GitHubPanel } from './components/GitHubPanel';
 import { GradleConsolePane } from './components/GradleConsolePane';
+import { OfflineIndicator, PWAInstallControl } from './components/PWAInstallControl';
 import { TaskDagView } from './components/TaskDagView';
 import { insertDependencyIntoBuildGradle } from './gradle/dslParser';
 import { gradleEngine } from './gradle/engine';
@@ -18,6 +30,8 @@ import {
   DependencyScope,
   FileLanguage,
   GradleCliFlags,
+  ImportedGitHubRepoPayload,
+  LinkedGitHubRepo,
   ProjectFile,
 } from './gradle/types';
 import {
@@ -46,6 +60,8 @@ function inferLanguage(path: string): FileLanguage {
 export default function App() {
   const [darkMode, setDarkMode] = useState<boolean>(true);
   const [activeView, setActiveView] = useState<WorkspaceView>('editor');
+  const [mobileSidebarOpen, setMobileSidebarOpen] = useState<boolean>(false);
+  const [mobileEditorTab, setMobileEditorTab] = useState<'code' | 'console'>('code');
   const [activeTemplateId, setActiveTemplateId] = useState<string>(
     PROJECT_TEMPLATES[0].id
   );
@@ -76,6 +92,7 @@ export default function App() {
   const [isRemoteBuilding, setIsRemoteBuilding] = useState<boolean>(false);
   const [remoteLogs, setRemoteLogs] = useState<string[]>([]);
   const [remoteError, setRemoteError] = useState<string | null>(null);
+  const [linkedGitHubRepo, setLinkedGitHubRepo] = useState<LinkedGitHubRepo | null>(null);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -96,6 +113,34 @@ export default function App() {
     () => gradleEngine.buildDependencyTree(parsedProject),
     [parsedProject]
   );
+
+  const repoChanges = useMemo(() => {
+    if (!linkedGitHubRepo) return null;
+    const orig = linkedGitHubRepo.originalFiles;
+    const currentMap = new Map(files.map((f) => [f.path, f.content]));
+    const modifiedPaths: string[] = [];
+    const addedPaths: string[] = [];
+    const deletedPaths: string[] = [];
+
+    for (const [p, content] of currentMap.entries()) {
+      if (!(p in orig)) {
+        addedPaths.push(p);
+      } else if (orig[p] !== content) {
+        modifiedPaths.push(p);
+      }
+    }
+    for (const p of Object.keys(orig)) {
+      if (!currentMap.has(p)) {
+        deletedPaths.push(p);
+      }
+    }
+    return {
+      modifiedPaths: modifiedPaths.sort(),
+      addedPaths: addedPaths.sort(),
+      deletedPaths: deletedPaths.sort(),
+      total: modifiedPaths.length + addedPaths.length + deletedPaths.length,
+    };
+  }, [files, linkedGitHubRepo]);
 
   const liveDiagnostics = useMemo(() => {
     const configDiags = [
@@ -191,6 +236,7 @@ export default function App() {
     if (!tpl) return;
     gradleEngine.clearCache();
     setCacheCount(0);
+    setLinkedGitHubRepo(null);
     setActiveTemplateId(tpl.id);
     const cloned = applyAutoWorkflowsIfEnabled(
       tpl.files.map((f) => ({ ...f }))
@@ -326,6 +372,7 @@ export default function App() {
   const applyImportedProject = (importedRaw: ProjectFile[]) => {
     const normalized = normalizeImportedPaths(importedRaw);
     if (normalized.length === 0) return;
+    setLinkedGitHubRepo(null);
     const imported = applyAutoWorkflowsIfEnabled(normalized);
     gradleEngine.clearCache();
     setCacheCount(0);
@@ -342,6 +389,78 @@ export default function App() {
     setRemoteError(null);
     setActiveView('editor');
     void executeGradleCommand('./gradlew build', imported);
+  };
+
+  const handleOpenGitHubRepository = (payload: ImportedGitHubRepoPayload) => {
+    const snapshot: Record<string, string> = {};
+    for (const f of payload.files) {
+      snapshot[f.path] = f.content;
+    }
+
+    const baseFiles: ProjectFile[] =
+      payload.files.length > 0
+        ? payload.files.map((f) => ({
+            path: f.path,
+            content: f.content,
+            language: inferLanguage(f.path),
+          }))
+        : [
+            {
+              path: 'README.md',
+              content: `# ${payload.repo}\n\nEditado desde Gradle Studio.\n`,
+              language: 'text',
+            },
+          ];
+
+    const hasGradleBuild = baseFiles.some(
+      (f) =>
+        f.path.endsWith('build.gradle') ||
+        f.path.endsWith('build.gradle.kts') ||
+        f.path.endsWith('settings.gradle') ||
+        f.path.endsWith('settings.gradle.kts')
+    );
+
+    const workspaceFiles = hasGradleBuild
+      ? applyAutoWorkflowsIfEnabled(baseFiles)
+      : baseFiles;
+
+    gradleEngine.clearCache();
+    setCacheCount(0);
+    setLinkedGitHubRepo({
+      owner: payload.owner,
+      repo: payload.repo,
+      fullName: payload.fullName,
+      branch: payload.branch,
+      defaultBranch: payload.defaultBranch,
+      commitSha: payload.commitSha,
+      htmlUrl: payload.htmlUrl,
+      private: payload.private,
+      originalFiles: snapshot,
+      skippedCount: payload.skippedCount,
+      truncated: payload.truncated,
+    });
+    setFiles(workspaceFiles);
+
+    const preferredFile =
+      workspaceFiles.find((f) => f.path.endsWith('build.gradle.kts'))?.path ??
+      workspaceFiles.find((f) => f.path.endsWith('build.gradle'))?.path ??
+      workspaceFiles.find((f) => f.path.toLowerCase() === 'readme.md')?.path ??
+      workspaceFiles.find((f) => /\.(kt|java|ts|tsx|js|py|go|rs)$/.test(f.path))?.path ??
+      workspaceFiles[0]?.path ??
+      '';
+
+    setActiveFilePath(preferredFile);
+    setLatestRun(null);
+    setWorkspaceArtifacts([]);
+    setBuildHistory([]);
+    setRemoteLogs([]);
+    setRemoteError(null);
+    setMobileEditorTab('code');
+    setActiveView('editor');
+
+    if (hasGradleBuild) {
+      void executeGradleCommand('./gradlew build', workspaceFiles);
+    }
   };
 
   const handleImportZip = async (zipFile: File) => {
@@ -521,39 +640,93 @@ export default function App() {
   };
 
   const handlePushFilesPreparation = (): ProjectFile[] => {
-    const ensured = handleEnsureWorkflowNow(false);
+    const hasGradleBuild = files.some(
+      (f) =>
+        f.path.endsWith('build.gradle') ||
+        f.path.endsWith('build.gradle.kts') ||
+        f.path.endsWith('settings.gradle') ||
+        f.path.endsWith('settings.gradle.kts')
+    );
+    if (linkedGitHubRepo && !hasGradleBuild) {
+      return files;
+    }
+    const ensured = autoWorkflows ? handleEnsureWorkflowNow(false) : files;
     return ensureGradleWrapperForRemoteCi(ensured, parsedProject.rootProjectName);
+  };
+
+  const handleGitHubPushSuccess = (info: {
+    owner: string;
+    repo: string;
+    fullName: string;
+    branch: string;
+    commitSha: string;
+    pushedFiles: ProjectFile[];
+  }) => {
+    const nextSnapshot: Record<string, string> = {};
+    for (const f of info.pushedFiles) {
+      nextSnapshot[f.path] = f.content;
+    }
+    setLinkedGitHubRepo((prev) => ({
+      owner: info.owner,
+      repo: info.repo,
+      fullName: info.fullName,
+      branch: info.branch,
+      defaultBranch: prev?.fullName === info.fullName ? prev.defaultBranch : info.branch,
+      commitSha: info.commitSha,
+      htmlUrl: prev?.fullName === info.fullName ? prev.htmlUrl : `https://github.com/${info.fullName}`,
+      private: prev?.fullName === info.fullName ? prev.private : false,
+      originalFiles: nextSnapshot,
+      skippedCount: prev?.fullName === info.fullName ? prev.skippedCount : 0,
+      truncated: prev?.fullName === info.fullName ? prev.truncated : false,
+    }));
   };
 
   const activeFile = files.find((f) => f.path === activeFilePath);
 
-  const navItems: Array<{ id: WorkspaceView; label: string }> = [
-    { id: 'editor', label: 'Editor' },
-    { id: 'dag', label: 'Tareas y DAG' },
-    { id: 'dependencies', label: 'Dependencias' },
-    { id: 'artifacts', label: 'Artefactos' },
-    { id: 'emulator', label: 'Android Studio' },
-    { id: 'github', label: 'GitHub' },
+  const navItems: Array<{
+    id: WorkspaceView;
+    label: string;
+    shortLabel: string;
+    icon: React.ComponentType<{ className?: string }>;
+  }> = [
+    { id: 'editor', label: 'Editor', shortLabel: 'Editor', icon: Code2 },
+    { id: 'dag', label: 'Tareas y DAG', shortLabel: 'DAG', icon: GitFork },
+    { id: 'dependencies', label: 'Dependencias', shortLabel: 'Deps', icon: Package },
+    { id: 'artifacts', label: 'Artefactos', shortLabel: 'APK', icon: Archive },
+    { id: 'emulator', label: 'Android Studio', shortLabel: 'Emulador', icon: Smartphone },
+    { id: 'github', label: 'GitHub', shortLabel: 'GitHub', icon: GitBranch },
   ];
 
+  const errorBadgeCount = liveDiagnostics.filter((d) => d.severity === 'error').length;
+
   return (
-    <div className="min-h-screen h-screen flex flex-col bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100">
-      {/* Top Bar Contract: Zone 1 (1-line brand) — Zone 2 (4 nav links) — Zone 3 (1 primary CTA) */}
-      <header className="h-14 shrink-0 flex items-center justify-between gap-8 px-6 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950">
-        <a
-          href="#top"
-          onClick={(e) => {
-            e.preventDefault();
-            setActiveView('editor');
-          }}
-          className="text-base font-bold tracking-tight text-slate-900 dark:text-slate-100 whitespace-nowrap shrink-0"
-        >
-          Gradle Studio
-        </a>
+    <div className="min-h-screen h-[100dvh] flex flex-col bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100">
+      {/* Top Bar Contract: Zone 1 (1-line brand) — Zone 2 (nav links on desktop) — Zone 3 (1 primary CTA) */}
+      <header className="h-12 lg:h-14 shrink-0 sticky top-0 z-30 flex items-center justify-between gap-3 lg:gap-8 px-3 sm:px-6 border-b border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-slate-950/95 backdrop-blur-md">
+        <div className="flex items-center gap-2 min-w-0">
+          <button
+            type="button"
+            onClick={() => setMobileSidebarOpen(true)}
+            aria-label="Abrir explorador de archivos y tareas"
+            className="lg:hidden min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+          >
+            <FolderTree className="w-4 h-4" aria-hidden="true" />
+          </button>
+          <a
+            href="#top"
+            onClick={(e) => {
+              e.preventDefault();
+              setActiveView('editor');
+            }}
+            className="text-sm sm:text-base font-bold tracking-tight text-slate-900 dark:text-slate-100 whitespace-nowrap shrink-0"
+          >
+            Gradle Studio
+          </a>
+        </div>
 
         <nav
           aria-label="Vistas principales"
-          className="flex items-center gap-6 text-sm font-medium overflow-x-auto"
+          className="hidden lg:flex items-center gap-6 text-sm font-medium overflow-x-auto"
         >
           {navItems.map((item) => {
             const isActive = activeView === item.id;
@@ -578,23 +751,29 @@ export default function App() {
           <button
             type="button"
             disabled={isRunning}
-            onClick={() => void executeGradleCommand('./gradlew build')}
-            className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+            onClick={() => {
+              setMobileEditorTab('console');
+              void executeGradleCommand('./gradlew build');
+            }}
+            className="inline-flex items-center gap-1.5 sm:gap-2 min-h-[38px] lg:min-h-0 px-3 sm:px-4 py-1.5 sm:py-2 text-xs font-semibold rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
           >
             <Play className="w-3.5 h-3.5" aria-hidden="true" />
-            {isRunning ? 'Compilando...' : 'Compilar proyecto'}
+            <span className="sm:hidden">{isRunning ? 'Compilando' : 'Compilar'}</span>
+            <span className="hidden sm:inline">
+              {isRunning ? 'Compilando...' : 'Compilar proyecto'}
+            </span>
           </button>
         </div>
       </header>
 
-      {/* Secondary Workspace Context Strip (Project summary & Theme Toggle, outside <header>) */}
-      <div className="shrink-0 flex flex-wrap items-center justify-between gap-3 px-6 py-2 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/50 text-xs text-slate-600 dark:text-slate-400">
-        <div className="flex flex-wrap items-center gap-2 tabular-nums">
-          <span className="font-medium text-slate-900 dark:text-slate-200">
+      {/* Secondary Workspace Context Strip (Project summary, Install PWA & Theme Toggle, outside <header>) */}
+      <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 px-3 sm:px-6 py-2 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/50 text-xs text-slate-600 dark:text-slate-400">
+        <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 tabular-nums min-w-0">
+          <span className="font-medium text-slate-900 dark:text-slate-200 truncate max-w-[140px] sm:max-w-none">
             {parsedProject.rootProjectName}
           </span>
-          <span aria-hidden="true">·</span>
-          <span>
+          <span className="hidden sm:inline" aria-hidden="true">·</span>
+          <span className="hidden sm:inline">
             {parsedProject.includedModules.length > 0
               ? `${parsedProject.includedModules.length} módulos (${parsedProject.includedModules.join(', ')})`
               : 'Módulo único'}
@@ -603,15 +782,36 @@ export default function App() {
           <span>
             Java {parsedProject.modules[0]?.javaVersion ?? 21}
           </span>
-          {latestRun && (
+          {linkedGitHubRepo && (
             <>
               <span aria-hidden="true">·</span>
+              <button
+                type="button"
+                onClick={() => setActiveView('github')}
+                className="inline-flex items-center gap-1.5 font-mono text-emerald-700 dark:text-emerald-400 hover:underline truncate max-w-[220px] sm:max-w-none"
+                title={`Repositorio abierto: ${linkedGitHubRepo.fullName} (${linkedGitHubRepo.branch})`}
+              >
+                <GitBranch className="w-3 h-3 shrink-0" aria-hidden="true" />
+                <span className="truncate">
+                  {linkedGitHubRepo.fullName} ({linkedGitHubRepo.branch})
+                </span>
+                {repoChanges && repoChanges.total > 0 && (
+                  <span className="font-sans font-semibold text-amber-700 dark:text-amber-300 tabular-nums">
+                    · {repoChanges.total} {repoChanges.total === 1 ? 'cambio' : 'cambios'}
+                  </span>
+                )}
+              </button>
+            </>
+          )}
+          {latestRun && (
+            <>
+              <span className="hidden md:inline" aria-hidden="true">·</span>
               <span
-                className={
+                className={`hidden md:inline ${
                   latestRun.success
                     ? 'text-emerald-700 dark:text-emerald-400 font-medium'
                     : 'text-rose-600 dark:text-rose-400 font-medium'
-                }
+                }`}
               >
                 Última compilación: {latestRun.success ? 'Exitosa' : 'Fallida'} ({latestRun.totalDurationMs} ms)
               </span>
@@ -619,24 +819,31 @@ export default function App() {
           )}
         </div>
 
-        <button
-          type="button"
-          onClick={() => setDarkMode((prev) => !prev)}
-          aria-label={darkMode ? 'Cambiar a tema claro' : 'Cambiar a tema oscuro'}
-          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap"
-        >
-          {darkMode ? (
-            <Sun className="w-3.5 h-3.5" aria-hidden="true" />
-          ) : (
-            <Moon className="w-3.5 h-3.5" aria-hidden="true" />
-          )}
-          {darkMode ? 'Tema claro' : 'Tema oscuro'}
-        </button>
+        <div className="flex items-center gap-2 shrink-0">
+          <PWAInstallControl compact />
+          <button
+            type="button"
+            onClick={() => setDarkMode((prev) => !prev)}
+            aria-label={darkMode ? 'Cambiar a tema claro' : 'Cambiar a tema oscuro'}
+            className="inline-flex items-center gap-1.5 min-h-[40px] lg:min-h-0 px-2.5 py-1 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap"
+          >
+            {darkMode ? (
+              <Sun className="w-3.5 h-3.5" aria-hidden="true" />
+            ) : (
+              <Moon className="w-3.5 h-3.5" aria-hidden="true" />
+            )}
+            <span className="hidden sm:inline">
+              {darkMode ? 'Tema claro' : 'Tema oscuro'}
+            </span>
+          </button>
+        </div>
       </div>
 
       {/* Main Workspace Split */}
-      <div className="flex-1 flex flex-col lg:flex-row min-h-0 overflow-hidden">
+      <div className="flex-1 flex flex-col lg:flex-row min-h-0 overflow-hidden pb-[52px] lg:pb-0">
+        {/* Desktop Sidebar */}
         <FileExplorerSidebar
+          className="hidden lg:flex w-[272px] shrink-0 border-r border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/60 flex-col min-h-0"
           templates={PROJECT_TEMPLATES}
           activeTemplateId={activeTemplateId}
           onSelectTemplate={handleSelectTemplate}
@@ -651,42 +858,144 @@ export default function App() {
           onImportZip={handleImportZip}
           onImportFolder={handleImportFolder}
           onExportZip={handleExportZip}
+          onOpenGitHubRepos={() => setActiveView('github')}
           tasks={taskGraph}
           onRunTask={(taskId) => void executeGradleCommand(`./gradlew ${taskId}`)}
           isRunning={isRunning}
         />
 
+        {/* Mobile Slide-Over Explorer Drawer */}
+        {mobileSidebarOpen && (
+          <div className="fixed inset-0 z-50 lg:hidden flex">
+            <div
+              className="fixed inset-0 bg-black/50 backdrop-blur-xs"
+              onClick={() => setMobileSidebarOpen(false)}
+              aria-hidden="true"
+            />
+            <div className="relative z-10 w-[86vw] max-w-[320px] h-full flex flex-col bg-slate-50 dark:bg-slate-900 shadow-2xl">
+              <FileExplorerSidebar
+                className="flex-1 w-full h-full flex flex-col min-h-0 border-r border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900"
+                onCloseDrawer={() => setMobileSidebarOpen(false)}
+                templates={PROJECT_TEMPLATES}
+                activeTemplateId={activeTemplateId}
+                onSelectTemplate={(id) => {
+                  handleSelectTemplate(id);
+                  setMobileSidebarOpen(false);
+                }}
+                files={files}
+                activeFilePath={activeFilePath}
+                onSelectFile={(path) => {
+                  setActiveFilePath(path);
+                  setActiveView('editor');
+                  setMobileEditorTab('code');
+                  setMobileSidebarOpen(false);
+                }}
+                onCreateFile={handleCreateFile}
+                onDeleteFile={handleDeleteFile}
+                onImportZip={(file) => {
+                  void handleImportZip(file);
+                  setMobileSidebarOpen(false);
+                }}
+                onImportFolder={(list) => {
+                  void handleImportFolder(list);
+                  setMobileSidebarOpen(false);
+                }}
+                onExportZip={handleExportZip}
+                onOpenGitHubRepos={() => {
+                  setMobileSidebarOpen(false);
+                  setActiveView('github');
+                }}
+                tasks={taskGraph}
+                onRunTask={(taskId) => {
+                  setActiveView('editor');
+                  setMobileEditorTab('console');
+                  setMobileSidebarOpen(false);
+                  void executeGradleCommand(`./gradlew ${taskId}`);
+                }}
+                isRunning={isRunning}
+              />
+            </div>
+          </div>
+        )}
+
         <main className="flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden">
           {activeView === 'editor' && (
             <>
-              <CodeEditorPane
-                file={activeFile}
-                diagnostics={liveDiagnostics}
-                onChangeContent={handleUpdateFileContent}
-                onQuickTask={(cmd) => void executeGradleCommand(cmd)}
-                isRunning={isRunning}
-              />
-              <GradleConsolePane
-                commandInput={commandInput}
-                onChangeCommandInput={setCommandInput}
-                onExecuteCommand={(cmd) => void executeGradleCommand(cmd)}
-                flags={flags}
-                onToggleFlag={(key) =>
-                  setFlags((prev) => ({ ...prev, [key]: !prev[key] }))
+              {/* Mobile Editor / Console Switcher */}
+              <div className="lg:hidden shrink-0 flex items-center gap-1 p-1.5 border-b border-slate-200 dark:border-slate-800 bg-slate-100/80 dark:bg-slate-900/70">
+                <button
+                  type="button"
+                  onClick={() => setMobileEditorTab('code')}
+                  className={`flex-1 min-h-[38px] px-3 py-1.5 text-xs font-medium rounded-md transition-colors ${
+                    mobileEditorTab === 'code'
+                      ? 'bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 shadow-xs'
+                      : 'text-slate-600 dark:text-slate-400'
+                  }`}
+                >
+                  Código ({activeFile?.path.split('/').pop() ?? 'Archivo'})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMobileEditorTab('console')}
+                  className={`flex-1 min-h-[38px] px-3 py-1.5 text-xs font-medium rounded-md transition-colors tabular-nums ${
+                    mobileEditorTab === 'console'
+                      ? 'bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 shadow-xs'
+                      : 'text-slate-600 dark:text-slate-400'
+                  }`}
+                >
+                  Consola Gradle{errorBadgeCount > 0 ? ` (${errorBadgeCount})` : ''}
+                </button>
+              </div>
+
+              <div
+                className={
+                  mobileEditorTab === 'code'
+                    ? 'flex-1 flex flex-col min-h-0'
+                    : 'hidden lg:flex lg:flex-1 lg:flex-col lg:min-h-0'
                 }
-                latestRun={latestRun}
-                isRunning={isRunning}
-                onClearBuildCache={() => {
-                  gradleEngine.clearCache();
-                  setCacheCount(0);
-                }}
-                cacheEntryCount={cacheCount}
-                onJumpToFile={(path) => {
-                  if (files.some((f) => f.path === path)) {
-                    setActiveFilePath(path);
+              >
+                <CodeEditorPane
+                  file={activeFile}
+                  diagnostics={liveDiagnostics}
+                  onChangeContent={handleUpdateFileContent}
+                  onQuickTask={(cmd) => {
+                    setMobileEditorTab('console');
+                    void executeGradleCommand(cmd);
+                  }}
+                  isRunning={isRunning}
+                />
+              </div>
+
+              <div
+                className={
+                  mobileEditorTab === 'console'
+                    ? 'flex-1 flex flex-col min-h-0'
+                    : 'hidden lg:flex lg:flex-col lg:shrink-0'
+                }
+              >
+                <GradleConsolePane
+                  commandInput={commandInput}
+                  onChangeCommandInput={setCommandInput}
+                  onExecuteCommand={(cmd) => void executeGradleCommand(cmd)}
+                  flags={flags}
+                  onToggleFlag={(key) =>
+                    setFlags((prev) => ({ ...prev, [key]: !prev[key] }))
                   }
-                }}
-              />
+                  latestRun={latestRun}
+                  isRunning={isRunning}
+                  onClearBuildCache={() => {
+                    gradleEngine.clearCache();
+                    setCacheCount(0);
+                  }}
+                  cacheEntryCount={cacheCount}
+                  onJumpToFile={(path) => {
+                    if (files.some((f) => f.path === path)) {
+                      setActiveFilePath(path);
+                      setMobileEditorTab('code');
+                    }
+                  }}
+                />
+              </div>
             </>
           )}
 
@@ -714,6 +1023,8 @@ export default function App() {
           {activeView === 'artifacts' && (
             <ArtifactsView
               artifacts={workspaceArtifacts}
+              files={files}
+              parsedProject={parsedProject}
               isAndroid={isAndroidProject}
               onRunBuild={() => void executeGradleCommand('./gradlew build')}
               onRunCommand={(cmd) => void executeGradleCommand(cmd)}
@@ -736,6 +1047,7 @@ export default function App() {
               files={files}
               parsedProject={parsedProject}
               latestRun={latestRun}
+              artifacts={workspaceArtifacts}
               isRunning={isRunning}
               onExecuteCommand={(cmd) => executeGradleCommand(cmd)}
               onJumpToFile={(path) => {
@@ -754,17 +1066,53 @@ export default function App() {
               projectName={parsedProject.rootProjectName}
               isAndroid={isAndroidProject}
               autoWorkflows={autoWorkflows}
+              linkedRepo={linkedGitHubRepo}
+              repoChanges={repoChanges}
               onToggleAutoWorkflows={handleToggleAutoWorkflows}
               onEnsureWorkflowNow={handleEnsureWorkflowNow}
               onPushFilesPreparation={handlePushFilesPreparation}
+              onOpenGitHubRepository={handleOpenGitHubRepository}
+              onUnlinkGitHubRepository={() => setLinkedGitHubRepo(null)}
+              onGitHubPushSuccess={handleGitHubPushSuccess}
               onOpenFileInEditor={(path) => {
                 setActiveFilePath(path);
+                setMobileEditorTab('code');
                 setActiveView('editor');
               }}
             />
           )}
         </main>
       </div>
+
+      {/* Mobile Fixed Bottom Tab Bar */}
+      <nav
+        aria-label="Navegación móvil"
+        className="lg:hidden fixed bottom-0 left-0 right-0 z-40 h-[52px] bg-white/95 dark:bg-slate-950/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 grid grid-cols-6 items-center px-1 pb-[env(safe-area-inset-bottom)]"
+      >
+        {navItems.map((item) => {
+          const Icon = item.icon;
+          const isActive = activeView === item.id;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => setActiveView(item.id)}
+              className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 rounded-md transition-colors ${
+                isActive
+                  ? 'text-emerald-600 dark:text-emerald-400 font-semibold'
+                  : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+              }`}
+            >
+              <Icon className="w-4 h-4 shrink-0" aria-hidden="true" />
+              <span className="text-[10px] leading-none tracking-tight whitespace-nowrap">
+                {item.shortLabel}
+              </span>
+            </button>
+          );
+        })}
+      </nav>
+
+      <OfflineIndicator />
     </div>
   );
 }

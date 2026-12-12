@@ -62,7 +62,7 @@ export const TaskDagView: React.FC<TaskDagViewProps> = ({
   );
 
   return (
-    <div className="flex-1 overflow-y-auto p-6 space-y-8 bg-white dark:bg-slate-950">
+    <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-6 sm:space-y-8 bg-white dark:bg-slate-950">
       {/* Header summary */}
       <div className="flex flex-wrap items-end justify-between gap-4 pb-4 border-b border-slate-200 dark:border-slate-800">
         <div>

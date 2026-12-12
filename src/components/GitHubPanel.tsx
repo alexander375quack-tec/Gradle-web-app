@@ -5,18 +5,25 @@ import {
   Copy,
   ExternalLink,
   FileCode2,
+  FolderGit2,
   GitBranch,
   GitCommitHorizontal,
+  Link2Off,
   LogOut,
   Play,
   Plus,
   RefreshCw,
+  Search,
   ShieldCheck,
   Sparkles,
   UploadCloud,
   XCircle,
 } from 'lucide-react';
-import { ProjectFile } from '../gradle/types';
+import {
+  ImportedGitHubRepoPayload,
+  LinkedGitHubRepo,
+  ProjectFile,
+} from '../gradle/types';
 import {
   ANDROID_WORKFLOW_PATH,
   JVM_WORKFLOW_PATH,
@@ -44,9 +51,17 @@ interface GitHubRepoItem {
   name: string;
   owner: string;
   fullName: string;
+  description?: string;
   private: boolean;
   defaultBranch: string;
   htmlUrl: string;
+  updatedAt?: string;
+}
+
+interface GitHubBranchItem {
+  name: string;
+  sha: string;
+  protected: boolean;
 }
 
 interface WorkflowRunItem {
@@ -66,7 +81,15 @@ interface PushResultState {
   commitUrl: string;
   actionsUrl: string;
   pushedCount: number;
+  deletedCount: number;
   pushedWorkflows: string[];
+}
+
+export interface RepoChangesSummary {
+  modifiedPaths: string[];
+  addedPaths: string[];
+  deletedPaths: string[];
+  total: number;
 }
 
 interface GitHubPanelProps {
@@ -74,9 +97,21 @@ interface GitHubPanelProps {
   projectName: string;
   isAndroid: boolean;
   autoWorkflows: boolean;
+  linkedRepo: LinkedGitHubRepo | null;
+  repoChanges: RepoChangesSummary | null;
   onToggleAutoWorkflows: (enabled: boolean) => void;
   onEnsureWorkflowNow: (forceRegenerate?: boolean) => ProjectFile[];
   onPushFilesPreparation: () => ProjectFile[];
+  onOpenGitHubRepository: (payload: ImportedGitHubRepoPayload) => void;
+  onUnlinkGitHubRepository: () => void;
+  onGitHubPushSuccess: (info: {
+    owner: string;
+    repo: string;
+    fullName: string;
+    branch: string;
+    commitSha: string;
+    pushedFiles: ProjectFile[];
+  }) => void;
   onOpenFileInEditor: (path: string) => void;
 }
 
@@ -85,7 +120,9 @@ function isSafeGitHubUrl(raw: string): boolean {
     const parsed = new URL(raw);
     return (
       parsed.protocol === 'https:' &&
-      (parsed.hostname === 'github.com' || parsed.hostname.endsWith('.github.com') || parsed.hostname === 'avatars.githubusercontent.com')
+      (parsed.hostname === 'github.com' ||
+        parsed.hostname.endsWith('.github.com') ||
+        parsed.hostname === 'avatars.githubusercontent.com')
     );
   } catch {
     return false;
@@ -97,9 +134,14 @@ export const GitHubPanel: React.FC<GitHubPanelProps> = ({
   projectName,
   isAndroid,
   autoWorkflows,
+  linkedRepo,
+  repoChanges,
   onToggleAutoWorkflows,
   onEnsureWorkflowNow,
   onPushFilesPreparation,
+  onOpenGitHubRepository,
+  onUnlinkGitHubRepository,
+  onGitHubPushSuccess,
   onOpenFileInEditor,
 }) => {
   const [authStatus, setAuthStatus] = useState<AuthStatusResponse | null>(null);
@@ -110,19 +152,39 @@ export const GitHubPanel: React.FC<GitHubPanelProps> = ({
 
   const [repos, setRepos] = useState<GitHubRepoItem[]>([]);
   const [isLoadingRepos, setIsLoadingRepos] = useState(false);
+  const [repoSearch, setRepoSearch] = useState('');
 
-  const [pushMode, setPushMode] = useState<'existing' | 'create'>('create');
-  const [selectedRepoFullName, setSelectedRepoFullName] = useState('');
+  // Open / Import repository state
+  const [openSourceMode, setOpenSourceMode] = useState<'list' | 'url'>('list');
+  const [openRepoFullName, setOpenRepoFullName] = useState('');
+  const [openBranches, setOpenBranches] = useState<GitHubBranchItem[]>([]);
+  const [openBranch, setOpenBranch] = useState('main');
+  const [isLoadingBranches, setIsLoadingBranches] = useState(false);
+  const [repoUrlInput, setRepoUrlInput] = useState('');
+  const [repoUrlBranchInput, setRepoUrlBranchInput] = useState('');
+  const [isImportingRepo, setIsImportingRepo] = useState(false);
+  const [importError, setImportError] = useState<string | null>(null);
+  const [importNotice, setImportNotice] = useState<string | null>(null);
+
+  // Push state
+  const [pushMode, setPushMode] = useState<'existing' | 'create'>(
+    linkedRepo ? 'existing' : 'create'
+  );
+  const [selectedRepoFullName, setSelectedRepoFullName] = useState(
+    linkedRepo?.fullName ?? ''
+  );
   const [newRepoName, setNewRepoName] = useState(() =>
     (projectName || 'gradle-studio-app').replace(/[^a-zA-Z0-9._-]/g, '-').slice(0, 60)
   );
   const [newRepoPrivate, setNewRepoPrivate] = useState(false);
   const [newRepoDescription, setNewRepoDescription] = useState(
-    'Proyecto Gradle con compilación automática en GitHub Actions'
+    'Proyecto Gradle sincronizado desde Gradle Studio'
   );
-  const [branch, setBranch] = useState('main');
+  const [branch, setBranch] = useState(linkedRepo?.branch ?? 'main');
   const [commitMessage, setCommitMessage] = useState(
-    'Sincronizar proyecto Gradle y workflows de GitHub Actions'
+    linkedRepo
+      ? `Actualizar ${linkedRepo.repo} desde Gradle Studio`
+      : 'Sincronizar proyecto Gradle y workflows de GitHub Actions'
   );
   const [isPushing, setIsPushing] = useState(false);
   const [pushError, setPushError] = useState<string | null>(null);
@@ -137,12 +199,32 @@ export const GitHubPanel: React.FC<GitHubPanelProps> = ({
 
   const workflowPaths = useMemo(() => listWorkflowPaths(files), [files]);
   const expectedWorkflowPath = isAndroid ? ANDROID_WORKFLOW_PATH : JVM_WORKFLOW_PATH;
+  const hasGradleFiles = useMemo(
+    () =>
+      files.some(
+        (f) =>
+          f.path.endsWith('build.gradle') ||
+          f.path.endsWith('build.gradle.kts') ||
+          f.path.endsWith('settings.gradle') ||
+          f.path.endsWith('settings.gradle.kts')
+      ),
+    [files]
+  );
 
   useEffect(() => {
     setNewRepoName(
       (projectName || 'gradle-studio-app').replace(/[^a-zA-Z0-9._-]/g, '-').slice(0, 60)
     );
   }, [projectName]);
+
+  useEffect(() => {
+    if (linkedRepo) {
+      setPushMode('existing');
+      setSelectedRepoFullName(linkedRepo.fullName);
+      setBranch(linkedRepo.branch);
+      setCommitMessage(`Actualizar ${linkedRepo.repo} desde Gradle Studio`);
+    }
+  }, [linkedRepo]);
 
   const fetchAuthStatus = useCallback(async () => {
     setIsLoadingAuth(true);
@@ -151,11 +233,43 @@ export const GitHubPanel: React.FC<GitHubPanelProps> = ({
       if (resp.ok) {
         const data = (await resp.json()) as AuthStatusResponse;
         setAuthStatus(data);
+        if (!data.connected) {
+          setOpenSourceMode('url');
+        }
+      } else {
+        setOpenSourceMode('url');
       }
     } catch {
-      // Keep prior state
+      setOpenSourceMode('url');
     } finally {
       setIsLoadingAuth(false);
+    }
+  }, []);
+
+  const fetchBranchesForRepo = useCallback(async (owner: string, repo: string, fallbackBranch = 'main') => {
+    if (!owner || !repo) return;
+    setIsLoadingBranches(true);
+    try {
+      const resp = await fetch(
+        `/api/github/branches?owner=${encodeURIComponent(owner)}&repo=${encodeURIComponent(repo)}`
+      );
+      const data = (await resp.json().catch(() => ({}))) as {
+        branches?: GitHubBranchItem[];
+        defaultBranch?: string;
+      };
+      if (resp.ok && Array.isArray(data.branches)) {
+        setOpenBranches(data.branches);
+        const def = data.defaultBranch || data.branches[0]?.name || fallbackBranch;
+        setOpenBranch(def);
+      } else {
+        setOpenBranches([]);
+        setOpenBranch(fallbackBranch);
+      }
+    } catch {
+      setOpenBranches([]);
+      setOpenBranch(fallbackBranch);
+    } finally {
+      setIsLoadingBranches(false);
     }
   }, []);
 
@@ -167,14 +281,23 @@ export const GitHubPanel: React.FC<GitHubPanelProps> = ({
       const data = (await resp.json()) as { repos?: GitHubRepoItem[] };
       const list = Array.isArray(data.repos) ? data.repos : [];
       setRepos(list);
-      if (list.length > 0 && !selectedRepoFullName) {
-        setSelectedRepoFullName(list[0].fullName);
-        setBranch(list[0].defaultBranch || 'main');
+      if (list.length > 0) {
+        setOpenSourceMode('list');
+        setSelectedRepoFullName((prev) => prev || linkedRepo?.fullName || list[0].fullName);
+        setOpenRepoFullName((prev) => {
+          const chosen = prev || linkedRepo?.fullName || list[0].fullName;
+          const found = list.find((r) => r.fullName === chosen) ?? list[0];
+          void fetchBranchesForRepo(found.owner, found.name, found.defaultBranch || 'main');
+          return found.fullName;
+        });
+        if (!linkedRepo) {
+          setBranch((prev) => prev || list[0].defaultBranch || 'main');
+        }
       }
     } finally {
       setIsLoadingRepos(false);
     }
-  }, [selectedRepoFullName]);
+  }, [fetchBranchesForRepo, linkedRepo]);
 
   const fetchWorkflowRuns = useCallback(async (owner: string, repo: string) => {
     if (!owner || !repo) return;
@@ -312,6 +435,70 @@ export const GitHubPanel: React.FC<GitHubPanelProps> = ({
     await fetchAuthStatus();
   };
 
+  const executeImportRepo = async (params: {
+    owner?: string;
+    repo?: string;
+    repoUrl?: string;
+    branch?: string;
+  }) => {
+    setImportError(null);
+    setImportNotice(null);
+    setIsImportingRepo(true);
+    try {
+      const resp = await fetch('/api/github/import', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(params),
+      });
+      const data = (await resp.json().catch(() => ({}))) as
+        | (ImportedGitHubRepoPayload & { ok?: boolean; error?: string })
+        | { error?: string };
+
+      if (!resp.ok || !('ok' in data && data.ok)) {
+        setImportError(data.error ?? 'No se pudo abrir el repositorio desde GitHub.');
+        return;
+      }
+
+      const payload = data as ImportedGitHubRepoPayload;
+      setImportNotice(
+        `Repositorio ${payload.fullName} (${payload.branch}) abierto con ${payload.files.length} archivos editables${
+          payload.skippedCount ? ` (${payload.skippedCount} binarios/ignorados omitidos)` : ''
+        }.`
+      );
+      onOpenGitHubRepository(payload);
+    } catch {
+      setImportError('Error de red al descargar el repositorio desde GitHub.');
+    } finally {
+      setIsImportingRepo(false);
+    }
+  };
+
+  const handleOpenSelectedRepo = async (targetRepo?: GitHubRepoItem, branchOverride?: string) => {
+    const repoObj = targetRepo ?? repos.find((r) => r.fullName === openRepoFullName);
+    if (!repoObj) {
+      setImportError('Selecciona un repositorio para abrirlo.');
+      return;
+    }
+    await executeImportRepo({
+      owner: repoObj.owner,
+      repo: repoObj.name,
+      branch: branchOverride ?? (repoObj.fullName === openRepoFullName ? openBranch : repoObj.defaultBranch),
+    });
+  };
+
+  const handleOpenByUrlSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const raw = repoUrlInput.trim();
+    if (!raw) {
+      setImportError('Escribe una URL de GitHub o usuario/repositorio.');
+      return;
+    }
+    await executeImportRepo({
+      repoUrl: raw,
+      branch: repoUrlBranchInput.trim() || undefined,
+    });
+  };
+
   const handlePushToGitHub = async (e: React.FormEvent) => {
     e.preventDefault();
     setPushError(null);
@@ -319,14 +506,55 @@ export const GitHubPanel: React.FC<GitHubPanelProps> = ({
     setIsPushing(true);
 
     try {
-      // Automatically ensure .github/workflows/*.yml and gradlew wrapper are included
-      const filesToPush = onPushFilesPreparation();
-
+      const preparedFiles = onPushFilesPreparation();
+      const targetBranch = branch.trim() || 'main';
       const selectedRepo = repos.find((r) => r.fullName === selectedRepoFullName);
-      if (pushMode === 'existing' && !selectedRepo) {
+
+      if (pushMode === 'existing' && !selectedRepo && !linkedRepo) {
         setPushError('Selecciona un repositorio de destino.');
         setIsPushing(false);
         return;
+      }
+
+      const targetOwner =
+        pushMode === 'existing'
+          ? selectedRepo?.owner ?? linkedRepo?.owner
+          : undefined;
+      const targetRepoName =
+        pushMode === 'existing'
+          ? selectedRepo?.name ?? linkedRepo?.repo
+          : undefined;
+      const targetFullName =
+        pushMode === 'existing'
+          ? selectedRepo?.fullName ?? linkedRepo?.fullName
+          : undefined;
+
+      const isPushingLinkedSameBranch = Boolean(
+        pushMode === 'existing' &&
+          linkedRepo &&
+          targetFullName === linkedRepo.fullName &&
+          targetBranch === linkedRepo.branch &&
+          repoChanges
+      );
+
+      let filesToUpload = preparedFiles;
+      let deletedPaths: string[] = [];
+
+      if (isPushingLinkedSameBranch && repoChanges) {
+        const changedSet = new Set([
+          ...repoChanges.modifiedPaths,
+          ...repoChanges.addedPaths,
+        ]);
+        const filteredChanged = preparedFiles.filter((f) => changedSet.has(f.path));
+        if (filteredChanged.length === 0 && repoChanges.deletedPaths.length === 0) {
+          setPushError(
+            'No hay cambios locales respecto al último commit cargado. Edita algún archivo o cambia el nombre de la rama.'
+          );
+          setIsPushing(false);
+          return;
+        }
+        filesToUpload = filteredChanged;
+        deletedPaths = repoChanges.deletedPaths;
       }
 
       const resp = await fetch('/api/github/push', {
@@ -334,14 +562,15 @@ export const GitHubPanel: React.FC<GitHubPanelProps> = ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           mode: pushMode,
-          owner: pushMode === 'existing' ? selectedRepo?.owner : undefined,
-          repo: pushMode === 'existing' ? selectedRepo?.name : undefined,
+          owner: targetOwner,
+          repo: targetRepoName,
           newRepoName: pushMode === 'create' ? newRepoName.trim() : undefined,
           newRepoPrivate,
           newRepoDescription,
-          branch: branch.trim() || 'main',
+          branch: targetBranch,
           commitMessage: commitMessage.trim(),
-          files: filesToPush.map((f) => ({ path: f.path, content: f.content })),
+          files: filesToUpload.map((f) => ({ path: f.path, content: f.content })),
+          deletedPaths,
         }),
       });
 
@@ -352,6 +581,7 @@ export const GitHubPanel: React.FC<GitHubPanelProps> = ({
         repo?: string;
         repoFullName?: string;
         branch?: string;
+        commitSha?: string;
         commitUrl?: string;
         actionsUrl?: string;
         pushedCount?: number;
@@ -365,12 +595,24 @@ export const GitHubPanel: React.FC<GitHubPanelProps> = ({
 
       setPushResult({
         repoFullName: data.repoFullName ?? '',
-        branch: data.branch ?? branch,
+        branch: data.branch ?? targetBranch,
         commitUrl: data.commitUrl ?? '',
         actionsUrl: data.actionsUrl ?? '',
-        pushedCount: data.pushedCount ?? filesToPush.length,
+        pushedCount: data.pushedCount ?? filesToUpload.length,
+        deletedCount: deletedPaths.length,
         pushedWorkflows: Array.isArray(data.pushedWorkflows) ? data.pushedWorkflows : [],
       });
+
+      if (data.owner && data.repo && data.commitSha) {
+        onGitHubPushSuccess({
+          owner: data.owner,
+          repo: data.repo,
+          fullName: data.repoFullName ?? `${data.owner}/${data.repo}`,
+          branch: data.branch ?? targetBranch,
+          commitSha: data.commitSha,
+          pushedFiles: preparedFiles,
+        });
+      }
 
       await fetchRepos();
       if (data.owner && data.repo) {
@@ -383,88 +625,157 @@ export const GitHubPanel: React.FC<GitHubPanelProps> = ({
     }
   };
 
-  const selectedRepoObj = repos.find((r) => r.fullName === selectedRepoFullName);
+  const filteredRepos = useMemo(() => {
+    const q = repoSearch.trim().toLowerCase();
+    if (!q) return repos;
+    return repos.filter(
+      (r) =>
+        r.fullName.toLowerCase().includes(q) ||
+        (r.description ?? '').toLowerCase().includes(q)
+    );
+  }, [repos, repoSearch]);
+
+  const selectedRepoObj =
+    repos.find((r) => r.fullName === selectedRepoFullName) ??
+    (linkedRepo && selectedRepoFullName === linkedRepo.fullName
+      ? {
+          id: 0,
+          name: linkedRepo.repo,
+          owner: linkedRepo.owner,
+          fullName: linkedRepo.fullName,
+          private: linkedRepo.private,
+          defaultBranch: linkedRepo.defaultBranch,
+          htmlUrl: linkedRepo.htmlUrl,
+        }
+      : undefined);
+
+  const openRepoObj = repos.find((r) => r.fullName === openRepoFullName);
+
+  const isPushingSameLinkedBranch = Boolean(
+    pushMode === 'existing' &&
+      linkedRepo &&
+      selectedRepoFullName === linkedRepo.fullName &&
+      branch.trim() === linkedRepo.branch
+  );
 
   return (
-    <div className="flex-1 overflow-y-auto p-6 space-y-6 bg-white dark:bg-slate-950">
+    <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-6 bg-white dark:bg-slate-950">
       <div className="flex flex-wrap items-end justify-between gap-4 pb-4 border-b border-slate-200 dark:border-slate-800">
         <div>
           <h1 className="text-xl font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
             <GitBranch className="w-5 h-5 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
-            Integración con GitHub y Workflows automáticos
+            Repositorios GitHub y Workflows
           </h1>
           <p className="text-sm text-slate-600 dark:text-slate-400 mt-1">
-            Conecta tu cuenta mediante OAuth, genera automáticamente archivos de GitHub Actions (<span className="font-mono">.github/workflows/</span>) y compila tu proyecto en la nube.
+            Abre repositorios en el editor, modifica su código y vuelve a subir los cambios a cualquier rama.
           </p>
         </div>
       </div>
 
-      {/* Section 1: Automatic Workflows Management (always available even offline) */}
-      <section className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/40 p-5 space-y-4">
-        <div className="flex flex-wrap items-start justify-between gap-4">
-          <div className="space-y-1">
-            <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
-              <Sparkles className="w-4 h-4 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
-              Archivos de workflow automáticos (.github/workflows/)
-            </h2>
-            <p className="text-xs text-slate-600 dark:text-slate-400 max-w-2xl leading-5">
-              {isAndroid
-                ? `Proyecto Android detectado: se añade ${ANDROID_WORKFLOW_PATH} con JDK 17 + Android SDK para compilar APK Debug real.`
-                : `Proyecto Gradle JVM detectado: se añade ${JVM_WORKFLOW_PATH} para compilar, probar y empaquetar artefactos automáticamente.`}
-            </p>
-          </div>
+      {/* Active Linked Repository Banner & Diff Summary */}
+      {linkedRepo && (
+        <section className="rounded-lg border border-emerald-500/40 bg-emerald-50/50 dark:bg-emerald-950/20 p-5 space-y-4">
+          <div className="flex flex-wrap items-start justify-between gap-4">
+            <div className="space-y-1 min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <FolderGit2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" aria-hidden="true" />
+                <span className="font-mono text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
+                  {linkedRepo.fullName}
+                </span>
+                <span className="text-xs font-mono text-slate-600 dark:text-slate-400">
+                  rama {linkedRepo.branch}
+                  {linkedRepo.commitSha ? ` · ${linkedRepo.commitSha.slice(0, 7)}` : ''}
+                </span>
+              </div>
+              <p className="text-xs text-slate-600 dark:text-slate-400 tabular-nums">
+                {repoChanges && repoChanges.total > 0
+                  ? `Cambios locales listos para subir: ${repoChanges.addedPaths.length} añadidos, ${repoChanges.modifiedPaths.length} modificados, ${repoChanges.deletedPaths.length} eliminados.`
+                  : 'Espacio de trabajo sincronizado con el último commit abierto.'}
+              </p>
+              {linkedRepo.truncated && (
+                <p className="text-[11px] text-amber-700 dark:text-amber-300">
+                  Repositorio grande: se cargaron los primeros 500 archivos de texto.
+                </p>
+              )}
+            </div>
 
-          <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-800 dark:text-slate-200 cursor-pointer select-none">
-            <input
-              type="checkbox"
-              checked={autoWorkflows}
-              onChange={(e) => onToggleAutoWorkflows(e.target.checked)}
-              className="rounded border-slate-300 dark:border-slate-700 text-emerald-600 focus:ring-emerald-600"
-            />
-            Añadir workflows automáticamente
-          </label>
-        </div>
-
-        <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-          <div className="flex flex-wrap items-center gap-2">
-            {workflowPaths.length > 0 ? (
-              workflowPaths.map((wfPath) => (
-                <button
-                  key={wfPath}
-                  type="button"
-                  onClick={() => onOpenFileInEditor(wfPath)}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-emerald-600/30 bg-emerald-50/70 dark:bg-emerald-950/30 text-xs font-mono text-emerald-800 dark:text-emerald-300 hover:bg-emerald-100/80 dark:hover:bg-emerald-950/60 transition-colors"
+            <div className="flex flex-wrap items-center gap-2">
+              {isSafeGitHubUrl(linkedRepo.htmlUrl) && (
+                <a
+                  href={linkedRepo.htmlUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
                 >
-                  <FileCode2 className="w-3.5 h-3.5" aria-hidden="true" />
-                  {wfPath}
+                  Ver en GitHub
+                  <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
+                </a>
+              )}
+              <button
+                type="button"
+                disabled={isImportingRepo}
+                onClick={() =>
+                  void executeImportRepo({
+                    owner: linkedRepo.owner,
+                    repo: linkedRepo.repo,
+                    branch: linkedRepo.branch,
+                  })
+                }
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 transition-colors"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${isImportingRepo ? 'animate-spin' : ''}`} aria-hidden="true" />
+                Recargar desde GitHub
+              </button>
+              <button
+                type="button"
+                onClick={onUnlinkGitHubRepository}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+              >
+                <Link2Off className="w-3.5 h-3.5" aria-hidden="true" />
+                Desvincular
+              </button>
+            </div>
+          </div>
+
+          {repoChanges && repoChanges.total > 0 && (
+            <div className="rounded-md border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 p-3 max-h-40 overflow-y-auto space-y-1 text-xs font-mono">
+              {repoChanges.addedPaths.map((p) => (
+                <button
+                  key={`add-${p}`}
+                  type="button"
+                  onClick={() => onOpenFileInEditor(p)}
+                  className="w-full text-left flex items-center gap-2 px-1.5 py-0.5 rounded hover:bg-slate-100 dark:hover:bg-slate-900 text-emerald-700 dark:text-emerald-400"
+                >
+                  <span className="w-3 shrink-0">+</span>
+                  <span className="truncate">{p}</span>
                 </button>
-              ))
-            ) : (
-              <span className="text-xs text-slate-500 dark:text-slate-400">
-                No hay archivos en <span className="font-mono">.github/workflows/</span> todavía.
-              </span>
-            )}
-          </div>
+              ))}
+              {repoChanges.modifiedPaths.map((p) => (
+                <button
+                  key={`mod-${p}`}
+                  type="button"
+                  onClick={() => onOpenFileInEditor(p)}
+                  className="w-full text-left flex items-center gap-2 px-1.5 py-0.5 rounded hover:bg-slate-100 dark:hover:bg-slate-900 text-amber-700 dark:text-amber-300"
+                >
+                  <span className="w-3 shrink-0">~</span>
+                  <span className="truncate">{p}</span>
+                </button>
+              ))}
+              {repoChanges.deletedPaths.map((p) => (
+                <div
+                  key={`del-${p}`}
+                  className="flex items-center gap-2 px-1.5 py-0.5 text-rose-700 dark:text-rose-400"
+                >
+                  <span className="w-3 shrink-0">-</span>
+                  <span className="truncate line-through">{p}</span>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+      )}
 
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={() => {
-                onEnsureWorkflowNow(true);
-                onOpenFileInEditor(expectedWorkflowPath);
-              }}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
-            >
-              <Plus className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
-              {workflowPaths.includes(expectedWorkflowPath)
-                ? 'Regenerar y abrir workflow'
-                : 'Añadir archivo de workflow ahora'}
-            </button>
-          </div>
-        </div>
-      </section>
-
-      {/* Section 2: GitHub OAuth 2.0 Connection */}
+      {/* Section 1: GitHub OAuth 2.0 Connection */}
       <section className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div className="flex items-center gap-3">
@@ -489,8 +800,8 @@ export const GitHubPanel: React.FC<GitHubPanelProps> = ({
               </h2>
               <p className="text-xs text-slate-600 dark:text-slate-400">
                 {authStatus?.connected
-                  ? 'Permisos activos: lectura de usuario, repositorios y creación automática de workflows.'
-                  : 'Inicia sesión mediante OAuth 2.0 (scopes: read:user, repo, workflow).'}
+                  ? 'Puedes abrir repositorios públicos y privados, editarlos y subir commits.'
+                  : 'Inicia sesión para abrir repositorios privados y volver a subir tus cambios.'}
               </p>
             </div>
           </div>
@@ -570,7 +881,225 @@ export const GitHubPanel: React.FC<GitHubPanelProps> = ({
         )}
       </section>
 
-      {/* Section 3: Push Project + Workflows to GitHub & Actions Runs */}
+      {/* Section 2: Open Repository in Editor */}
+      <section className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+              <FolderGit2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+              Abrir repositorio para editar
+            </h2>
+            <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
+              Carga los archivos de un repositorio en el editor y conserva el seguimiento de cambios para volver a subirlo.
+            </p>
+          </div>
+
+          {authStatus?.connected && (
+            <div className="inline-flex items-center gap-1 p-1 rounded-lg bg-slate-100 dark:bg-slate-900 text-xs">
+              <button
+                type="button"
+                onClick={() => setOpenSourceMode('list')}
+                className={`px-3 py-1 rounded-md font-medium transition-colors ${
+                  openSourceMode === 'list'
+                    ? 'bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 shadow-xs'
+                    : 'text-slate-600 dark:text-slate-400'
+                }`}
+              >
+                Mis repositorios ({repos.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setOpenSourceMode('url')}
+                className={`px-3 py-1 rounded-md font-medium transition-colors ${
+                  openSourceMode === 'url'
+                    ? 'bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 shadow-xs'
+                    : 'text-slate-600 dark:text-slate-400'
+                }`}
+              >
+                Por URL o usuario/repo
+              </button>
+            </div>
+          )}
+        </div>
+
+        {authStatus?.connected && openSourceMode === 'list' ? (
+          <div className="space-y-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="flex-1 min-w-[200px] flex items-center gap-2 px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900">
+                <Search className="w-3.5 h-3.5 text-slate-400 shrink-0" aria-hidden="true" />
+                <input
+                  type="text"
+                  value={repoSearch}
+                  onChange={(e) => setRepoSearch(e.target.value)}
+                  placeholder="Filtrar tus repositorios..."
+                  className="w-full bg-transparent text-xs text-slate-900 dark:text-slate-100 outline-none"
+                />
+              </div>
+              <button
+                type="button"
+                disabled={isLoadingRepos}
+                onClick={() => void fetchRepos()}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${isLoadingRepos ? 'animate-spin' : ''}`} aria-hidden="true" />
+                Actualizar
+              </button>
+            </div>
+
+            {filteredRepos.length === 0 ? (
+              <p className="text-xs text-slate-500 dark:text-slate-400 py-2">
+                {isLoadingRepos
+                  ? 'Cargando repositorios de tu cuenta...'
+                  : 'No hay repositorios que coincidan con la búsqueda.'}
+              </p>
+            ) : (
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+                <div className="lg:col-span-7 border border-slate-200 dark:border-slate-800 rounded-lg divide-y divide-slate-200 dark:divide-slate-800 max-h-64 overflow-y-auto">
+                  {filteredRepos.map((r) => {
+                    const isPicked = r.fullName === openRepoFullName;
+                    return (
+                      <div
+                        key={r.id}
+                        className={`flex items-center justify-between gap-3 px-3.5 py-2.5 text-xs transition-colors ${
+                          isPicked
+                            ? 'bg-emerald-50/70 dark:bg-emerald-950/30'
+                            : 'hover:bg-slate-50 dark:hover:bg-slate-900/40'
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setOpenRepoFullName(r.fullName);
+                            void fetchBranchesForRepo(r.owner, r.name, r.defaultBranch || 'main');
+                          }}
+                          className="flex-1 min-w-0 text-left"
+                        >
+                          <div className="font-mono font-medium text-slate-900 dark:text-slate-100 truncate">
+                            {r.fullName}
+                          </div>
+                          <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                            {r.private ? 'Privado' : 'Público'} · rama {r.defaultBranch}
+                            {r.description ? ` · ${r.description}` : ''}
+                          </div>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isImportingRepo}
+                          onClick={() => {
+                            setOpenRepoFullName(r.fullName);
+                            void handleOpenSelectedRepo(r, r.defaultBranch);
+                          }}
+                          className="px-3 py-1.5 rounded-md bg-emerald-600 hover:bg-emerald-700 text-white font-medium whitespace-nowrap shrink-0 disabled:opacity-50"
+                        >
+                          Abrir
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                <div className="lg:col-span-5 p-4 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-900/40 space-y-3 text-xs">
+                  <div>
+                    <p className="font-semibold text-slate-900 dark:text-slate-100">
+                      {openRepoObj ? openRepoObj.fullName : 'Selecciona un repositorio'}
+                    </p>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                      Elige la rama que deseas abrir y editar en el espacio de trabajo.
+                    </p>
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-700 dark:text-slate-300 mb-1">
+                      Rama a abrir
+                    </label>
+                    {openBranches.length > 0 ? (
+                      <select
+                        value={openBranch}
+                        onChange={(e) => setOpenBranch(e.target.value)}
+                        disabled={isLoadingBranches}
+                        className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                      >
+                        {openBranches.map((b) => (
+                          <option key={b.name} value={b.name}>
+                            {b.name}
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      <input
+                        type="text"
+                        value={openBranch}
+                        onChange={(e) => setOpenBranch(e.target.value)}
+                        placeholder="main"
+                        className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                      />
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    disabled={isImportingRepo || !openRepoObj}
+                    onClick={() => void handleOpenSelectedRepo()}
+                    className="w-full inline-flex items-center justify-center gap-2 px-4 py-2 rounded-lg bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-950 font-semibold hover:opacity-90 disabled:opacity-50 transition-opacity"
+                  >
+                    <FolderGit2 className="w-4 h-4" aria-hidden="true" />
+                    {isImportingRepo ? 'Descargando archivos...' : 'Abrir en el editor'}
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        ) : (
+          <form onSubmit={(e) => void handleOpenByUrlSubmit(e)} className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
+            <div className="sm:col-span-6">
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                URL de GitHub o usuario/repositorio
+              </label>
+              <input
+                type="text"
+                value={repoUrlInput}
+                onChange={(e) => setRepoUrlInput(e.target.value)}
+                placeholder="https://github.com/usuario/mi-repo o usuario/mi-repo"
+                className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
+              />
+            </div>
+            <div className="sm:col-span-3">
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                Rama (opcional)
+              </label>
+              <input
+                type="text"
+                value={repoUrlBranchInput}
+                onChange={(e) => setRepoUrlBranchInput(e.target.value)}
+                placeholder="Rama por defecto"
+                className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
+              />
+            </div>
+            <div className="sm:col-span-3">
+              <button
+                type="submit"
+                disabled={isImportingRepo}
+                className="w-full inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50 transition-colors whitespace-nowrap"
+              >
+                <FolderGit2 className="w-4 h-4" aria-hidden="true" />
+                {isImportingRepo ? 'Abriendo...' : 'Abrir repositorio'}
+              </button>
+            </div>
+          </form>
+        )}
+
+        {importError && (
+          <div className="p-3 rounded-md border border-rose-200 dark:border-rose-900/60 bg-rose-50/70 dark:bg-rose-950/30 text-xs text-rose-800 dark:text-rose-200">
+            {importError}
+          </div>
+        )}
+
+        {importNotice && (
+          <div className="p-3 rounded-md border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/70 dark:bg-emerald-950/30 text-xs text-emerald-800 dark:text-emerald-200">
+            {importNotice}
+          </div>
+        )}
+      </section>
+
+      {/* Section 3: Push Project / Changes + Workflows to GitHub & Actions Runs */}
       {authStatus?.connected && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
           <form
@@ -579,21 +1108,10 @@ export const GitHubPanel: React.FC<GitHubPanelProps> = ({
           >
             <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
               <UploadCloud className="w-4 h-4 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
-              Subir proyecto y workflows a GitHub
+              {linkedRepo ? 'Subir cambios editados a GitHub' : 'Subir proyecto y workflows a GitHub'}
             </h2>
 
             <div className="flex items-center gap-2 p-1 bg-slate-100 dark:bg-slate-900 rounded-lg">
-              <button
-                type="button"
-                onClick={() => setPushMode('create')}
-                className={`flex-1 px-3 py-1.5 text-xs font-medium rounded-md transition-colors ${
-                  pushMode === 'create'
-                    ? 'bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 shadow-xs'
-                    : 'text-slate-600 dark:text-slate-400'
-                }`}
-              >
-                Crear nuevo repositorio
-              </button>
               <button
                 type="button"
                 onClick={() => setPushMode('existing')}
@@ -604,6 +1122,17 @@ export const GitHubPanel: React.FC<GitHubPanelProps> = ({
                 }`}
               >
                 Repositorio existente ({repos.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setPushMode('create')}
+                className={`flex-1 px-3 py-1.5 text-xs font-medium rounded-md transition-colors ${
+                  pushMode === 'create'
+                    ? 'bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 shadow-xs'
+                    : 'text-slate-600 dark:text-slate-400'
+                }`}
+              >
+                Crear nuevo repositorio
               </button>
             </div>
 
@@ -671,7 +1200,14 @@ export const GitHubPanel: React.FC<GitHubPanelProps> = ({
                   }}
                   className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
                 >
-                  {repos.length === 0 && <option value="">Sin repositorios disponibles</option>}
+                  {repos.length === 0 && !linkedRepo && (
+                    <option value="">Sin repositorios disponibles</option>
+                  )}
+                  {linkedRepo && !repos.some((r) => r.fullName === linkedRepo.fullName) && (
+                    <option value={linkedRepo.fullName}>
+                      {linkedRepo.fullName} (abierto actualmente)
+                    </option>
+                  )}
                   {repos.map((r) => (
                     <option key={r.id} value={r.fullName}>
                       {r.fullName} {r.private ? '(privado)' : '(público)'}
@@ -684,7 +1220,7 @@ export const GitHubPanel: React.FC<GitHubPanelProps> = ({
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
                 <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                  Rama
+                  Rama destino (puedes crear una nueva)
                 </label>
                 <input
                   type="text"
@@ -709,7 +1245,13 @@ export const GitHubPanel: React.FC<GitHubPanelProps> = ({
             <div className="text-xs text-slate-600 dark:text-slate-400 flex items-center gap-1.5">
               <GitCommitHorizontal className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" aria-hidden="true" />
               <span>
-                Se incluirán automáticamente <span className="font-mono">{expectedWorkflowPath}</span> y Gradle Wrapper en el commit.
+                {isPushingSameLinkedBranch && repoChanges
+                  ? repoChanges.total > 0
+                    ? `Se subirán ${repoChanges.addedPaths.length + repoChanges.modifiedPaths.length} archivos cambiados y ${repoChanges.deletedPaths.length} eliminaciones sin alterar archivos binarios.`
+                    : 'No hay cambios locales pendientes en esta rama. Edita archivos o escribe un nombre de rama nuevo.'
+                  : hasGradleFiles && autoWorkflows
+                  ? `Se subirán ${files.length} archivos incluyendo ${expectedWorkflowPath} y Gradle Wrapper.`
+                  : `Se subirán ${files.length} archivos del espacio de trabajo actual.`}
               </span>
             </div>
 
@@ -720,8 +1262,10 @@ export const GitHubPanel: React.FC<GitHubPanelProps> = ({
             >
               <UploadCloud className="w-4 h-4" aria-hidden="true" />
               {isPushing
-                ? 'Subiendo proyecto y workflows...'
-                : 'Subir código y workflows a GitHub'}
+                ? 'Subiendo cambios a GitHub...'
+                : isPushingSameLinkedBranch
+                ? 'Subir cambios a GitHub'
+                : 'Subir proyecto a GitHub'}
             </button>
 
             {pushError && (
@@ -734,11 +1278,12 @@ export const GitHubPanel: React.FC<GitHubPanelProps> = ({
               <div className="p-4 rounded-md border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/70 dark:bg-emerald-950/30 text-xs text-emerald-900 dark:text-emerald-200 space-y-2">
                 <div className="font-semibold flex items-center gap-1.5">
                   <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
-                  Sincronizado en {pushResult.repoFullName} ({pushResult.branch}) · {pushResult.pushedCount} archivos
+                  Sincronizado en {pushResult.repoFullName} ({pushResult.branch}) · {pushResult.pushedCount} subidos
+                  {pushResult.deletedCount > 0 ? ` · ${pushResult.deletedCount} eliminados` : ''}
                 </div>
                 {pushResult.pushedWorkflows.length > 0 && (
                   <div className="font-mono text-[11px]">
-                    Workflows añadidos: {pushResult.pushedWorkflows.join(', ')}
+                    Workflows actualizados: {pushResult.pushedWorkflows.join(', ')}
                   </div>
                 )}
                 <div className="flex flex-wrap gap-3 pt-1">
@@ -760,7 +1305,7 @@ export const GitHubPanel: React.FC<GitHubPanelProps> = ({
                       rel="noopener noreferrer"
                       className="inline-flex items-center gap-1 font-medium underline hover:no-underline"
                     >
-                      Abrir GitHub Actions (descargar APK/JAR)
+                      Abrir GitHub Actions
                       <ExternalLink className="w-3 h-3" aria-hidden="true" />
                     </a>
                   )}
@@ -801,7 +1346,7 @@ export const GitHubPanel: React.FC<GitHubPanelProps> = ({
               <p className="text-xs text-slate-500 dark:text-slate-400 leading-5">
                 {selectedRepoObj || pushResult
                   ? 'No hay ejecuciones recientes para mostrar todavía. Tras hacer push, el workflow comenzará en unos segundos.'
-                  : 'Selecciona un repositorio existente o sube un nuevo proyecto para ver las ejecuciones de CI/CD.'}
+                  : 'Selecciona un repositorio existente o sube un proyecto para ver las ejecuciones de CI/CD.'}
               </p>
             ) : (
               <ul className="divide-y divide-slate-200 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-md overflow-hidden">
@@ -845,6 +1390,71 @@ export const GitHubPanel: React.FC<GitHubPanelProps> = ({
           </div>
         </div>
       )}
+
+      {/* Section 4: Automatic Workflows Management */}
+      <section className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/40 p-5 space-y-4">
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div className="space-y-1">
+            <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+              <Sparkles className="w-4 h-4 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+              Archivos de workflow automáticos (.github/workflows/)
+            </h2>
+            <p className="text-xs text-slate-600 dark:text-slate-400 max-w-2xl leading-5">
+              {isAndroid
+                ? `Proyecto Android detectado: se añade ${ANDROID_WORKFLOW_PATH} con JDK 17 + Android SDK para compilar APK Debug real.`
+                : `Proyecto Gradle JVM detectado: se añade ${JVM_WORKFLOW_PATH} para compilar, probar y empaquetar artefactos automáticamente.`}
+            </p>
+          </div>
+
+          <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-800 dark:text-slate-200 cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={autoWorkflows}
+              onChange={(e) => onToggleAutoWorkflows(e.target.checked)}
+              className="rounded border-slate-300 dark:border-slate-700 text-emerald-600 focus:ring-emerald-600"
+            />
+            Añadir workflows automáticamente
+          </label>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+          <div className="flex flex-wrap items-center gap-2">
+            {workflowPaths.length > 0 ? (
+              workflowPaths.map((wfPath) => (
+                <button
+                  key={wfPath}
+                  type="button"
+                  onClick={() => onOpenFileInEditor(wfPath)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-emerald-600/30 bg-emerald-50/70 dark:bg-emerald-950/30 text-xs font-mono text-emerald-800 dark:text-emerald-300 hover:bg-emerald-100/80 dark:hover:bg-emerald-950/60 transition-colors"
+                >
+                  <FileCode2 className="w-3.5 h-3.5" aria-hidden="true" />
+                  {wfPath}
+                </button>
+              ))
+            ) : (
+              <span className="text-xs text-slate-500 dark:text-slate-400">
+                No hay archivos en <span className="font-mono">.github/workflows/</span> todavía.
+              </span>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                onEnsureWorkflowNow(true);
+                onOpenFileInEditor(expectedWorkflowPath);
+              }}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+            >
+              <Plus className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+              {workflowPaths.includes(expectedWorkflowPath)
+                ? 'Regenerar y abrir workflow'
+                : 'Añadir archivo de workflow ahora'}
+            </button>
+          </div>
+        </div>
+      </section>
     </div>
   );
 };

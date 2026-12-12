@@ -253,3 +253,33 @@ export interface CompiledClassInfo {
   }>;
   javaMajorVersion: number;
 }
+
+export interface ImportedGitHubRepoPayload {
+  owner: string;
+  repo: string;
+  fullName: string;
+  branch: string;
+  defaultBranch: string;
+  commitSha: string;
+  htmlUrl: string;
+  private: boolean;
+  isEmpty?: boolean;
+  files: Array<{ path: string; content: string }>;
+  skippedCount?: number;
+  truncated?: boolean;
+}
+
+export interface LinkedGitHubRepo {
+  owner: string;
+  repo: string;
+  fullName: string;
+  branch: string;
+  defaultBranch: string;
+  commitSha: string;
+  htmlUrl: string;
+  private: boolean;
+  originalFiles: Record<string, string>;
+  skippedCount?: number;
+  truncated?: boolean;
+}
+

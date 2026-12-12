@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
+  Archive,
   BatteryCharging,
   Camera,
   CheckCircle2,
@@ -8,9 +9,11 @@ import {
   Cpu,
   FolderOpen,
   Layers,
+  Link2,
   Lock,
   MapPin,
   Moon,
+  Package,
   Play,
   Power,
   RefreshCw,
@@ -23,6 +26,7 @@ import {
   Terminal,
   Trash2,
   Triangle,
+  Vibrate,
   Volume2,
   Wifi,
   WifiOff,
@@ -34,12 +38,23 @@ import {
   parseAndroidLayouts,
   parseAndroidManifest,
 } from '../gradle/androidInspector';
-import { BuildRunResult, ParsedGradleProject, ProjectFile } from '../gradle/types';
+import {
+  ArtifactVerificationReport,
+  verifyAndExecuteDeb,
+  verifyAndExecuteJar,
+} from '../gradle/artifactVerifier';
+import {
+  BuildArtifact,
+  BuildRunResult,
+  ParsedGradleProject,
+  ProjectFile,
+} from '../gradle/types';
 
 interface AndroidStudioEmulatorViewProps {
   files: ProjectFile[];
   parsedProject: ParsedGradleProject;
   latestRun: BuildRunResult | null;
+  artifacts?: BuildArtifact[];
   isRunning: boolean;
   onExecuteCommand: (cmd: string) => Promise<void>;
   onJumpToFile: (path: string) => void;
@@ -47,11 +62,19 @@ interface AndroidStudioEmulatorViewProps {
 }
 
 type AvdDeviceId = 'pixel-8-pro' | 'pixel-7a' | 'nexus-5x' | 'pixel-tablet';
-type EmulatorScreen = 'launcher' | 'app' | 'settings' | 'apk-inspector' | 'adb-shell' | 'recents';
+type EmulatorScreen =
+  | 'launcher'
+  | 'app'
+  | 'settings'
+  | 'apk-inspector'
+  | 'pkg-runner'
+  | 'adb-shell'
+  | 'recents';
 type ToolWindowTab = 'logcat' | 'inspector' | 'controls';
 type LogcatLevel = 'V' | 'D' | 'I' | 'W' | 'E';
 type NetworkProfile = 'wifi-5g' | 'wifi-only' | 'lte' | 'airplane';
 type LifecycleState = 'CREATED' | 'STARTED' | 'RESUMED' | 'PAUSED' | 'STOPPED';
+type ZoomMode = 'auto' | 0.85 | 1;
 
 interface AvdProfile {
   id: AvdDeviceId;
@@ -141,11 +164,30 @@ export const AndroidStudioEmulatorView: React.FC<AndroidStudioEmulatorViewProps>
   files,
   parsedProject,
   latestRun,
+  artifacts,
   isRunning,
   onExecuteCommand,
   onJumpToFile,
   onSwitchToAndroidTemplate,
 }) => {
+  const allArtifacts = useMemo(() => {
+    const byPath = new Map<string, BuildArtifact>();
+    for (const art of artifacts ?? []) {
+      byPath.set(art.path, art);
+    }
+    for (const art of latestRun?.artifacts ?? []) {
+      byPath.set(art.path, art);
+    }
+    return Array.from(byPath.values());
+  }, [artifacts, latestRun]);
+
+  const packageArtifacts = useMemo(
+    () =>
+      allArtifacts.filter(
+        (a) => (a.kind === 'jar' && !a.path.endsWith('-sources.jar')) || a.kind === 'deb'
+      ),
+    [allArtifacts]
+  );
   const manifest = useMemo(
     () => parseAndroidManifest(files, parsedProject),
     [files, parsedProject]
@@ -227,7 +269,12 @@ export const AndroidStudioEmulatorView: React.FC<AndroidStudioEmulatorViewProps>
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [launcherSearch, setLauncherSearch] = useState<string>('');
   const [intentExtraInput, setIntentExtraInput] = useState<string>('A84920');
+  const [deepLinkInput, setDeepLinkInput] = useState<string>('myapp://detalle?id=42');
   const [widgetValues, setWidgetValues] = useState<Record<string, string | boolean>>({});
+  const [zoomMode, setZoomMode] = useState<ZoomMode>('auto');
+  const [stageWidth, setStageWidth] = useState<number>(0);
+  const [pkgReport, setPkgReport] = useState<ArtifactVerificationReport | null>(null);
+  const [isVerifyingPkg, setIsVerifyingPkg] = useState<boolean>(false);
 
   // Right Tool Window State
   const [toolTab, setToolTab] = useState<ToolWindowTab>('logcat');
@@ -240,7 +287,7 @@ export const AndroidStudioEmulatorView: React.FC<AndroidStudioEmulatorViewProps>
       pid: 512,
       level: 'I',
       tag: 'SystemServer',
-      message: 'AVD inicializado · Android Runtime listo para recibir APK.',
+      message: 'AVD inicializado · Android Runtime listo para recibir APK, JAR y DEB.',
     },
   ]);
 
@@ -251,9 +298,22 @@ export const AndroidStudioEmulatorView: React.FC<AndroidStudioEmulatorViewProps>
     '35',
   ]);
 
+  const stageContainerRef = useRef<HTMLDivElement | null>(null);
   const logcatEndRef = useRef<HTMLDivElement | null>(null);
   const volumeTimerRef = useRef<number | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    const el = stageContainerRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        setStageWidth(entry.contentRect.width);
+      }
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
 
   useEffect(() => {
     setSelectedEntryFqcn((prev) =>
@@ -464,20 +524,93 @@ export const AndroidStudioEmulatorView: React.FC<AndroidStudioEmulatorViewProps>
     showAndroidToast('Captura guardada');
   };
 
-  const handleAdbCommand = (e: React.FormEvent) => {
+  const handleRunPackageArtifact = async (art: BuildArtifact) => {
+    if (art.kind !== 'jar' && art.kind !== 'deb') return;
+    setIsVerifyingPkg(true);
+    try {
+      const report =
+        art.kind === 'jar'
+          ? await verifyAndExecuteJar(art, files, parsedProject)
+          : await verifyAndExecuteDeb(art, files, parsedProject);
+      setPkgReport(report);
+      appendLogcat(
+        report.validFormat && report.executedOk ? 'I' : 'E',
+        art.kind === 'jar' ? 'JvmSandbox' : 'PackageInstaller',
+        `${art.path.split('/').pop()} · formato=${report.validFormat ? 'OK' : 'ERR'} · exec=${report.executedOk ? 'OK' : 'ERR'}`,
+        3410
+      );
+      for (const line of report.stdout.slice(0, 8)) {
+        appendLogcat('I', 'System.out', line, 3410);
+      }
+      showAndroidToast(
+        report.validFormat && report.executedOk
+          ? `${art.kind.toUpperCase()} ejecutado OK`
+          : `Error en ${art.kind.toUpperCase()}`
+      );
+    } finally {
+      setIsVerifyingPkg(false);
+    }
+  };
+
+  const handleAdbCommand = async (e: React.FormEvent) => {
     e.preventDefault();
     const cmd = adbInput.trim();
     if (!cmd) return;
+    setAdbInput('');
     const nextLines = [...adbLines, `emulator_arm64:/ $ ${cmd}`];
 
     if (cmd === 'help') {
       nextLines.push(
-        'Comandos: pm list packages, getprop ro.build.version.sdk, dumpsys battery, am start, logcat -c, clear'
+        'Comandos: ls /build, java -jar <jar>, dpkg-deb -I <deb>, dpkg-deb -c <deb>, dpkg -i <deb>, pm list packages, getprop ro.build.version.sdk, dumpsys battery, am start, logcat -c, clear'
       );
     } else if (cmd === 'clear') {
       setAdbLines([]);
-      setAdbInput('');
       return;
+    } else if (cmd === 'ls /build' || cmd === 'ls build') {
+      if (allArtifacts.length === 0) {
+        nextLines.push('(sin artefactos; ejecuta ./gradlew build, jar o packageDeb)');
+      } else {
+        for (const a of allArtifacts.slice(0, 20)) {
+          nextLines.push(`${a.kind.padEnd(8)} ${a.sizeBytes}B  ${a.path}`);
+        }
+      }
+    } else if (cmd.startsWith('java -jar')) {
+      const arg = cmd.replace(/^java\s+-jar\s*/, '').trim();
+      const targetJar =
+        allArtifacts.find(
+          (a) => a.kind === 'jar' && !a.path.endsWith('-sources.jar') && (arg ? a.path.endsWith(arg) || a.path === arg : true)
+        ) ?? null;
+      if (!targetJar) {
+        nextLines.push(`Error: no se encontró el JAR '${arg || '*.jar'}'. Ejecuta ./gradlew jar primero.`);
+      } else {
+        const rep = await verifyAndExecuteJar(targetJar, files, parsedProject);
+        nextLines.push(`Main-Class: ${rep.mainClass ?? '(sin Main-Class)'}`);
+        nextLines.push(...(rep.stdout.length > 0 ? rep.stdout : [rep.error ?? 'Sin salida']));
+        appendLogcat('I', 'JvmSandbox', `adb java -jar ${targetJar.path.split('/').pop()}`);
+      }
+    } else if (cmd.startsWith('dpkg-deb -I') || cmd.startsWith('dpkg-deb -c') || cmd.startsWith('dpkg -i')) {
+      const isInfo = cmd.startsWith('dpkg-deb -I');
+      const isContents = cmd.startsWith('dpkg-deb -c');
+      const arg = cmd.replace(/^dpkg(?:-deb)?\s+-[Ici]\s*/, '').trim();
+      const targetDeb =
+        allArtifacts.find(
+          (a) => a.kind === 'deb' && (arg ? a.path.endsWith(arg) || a.path === arg : true)
+        ) ?? null;
+      if (!targetDeb) {
+        nextLines.push(`dpkg: error: no se encontró '${arg || '*.deb'}'. Ejecuta ./gradlew packageDeb primero.`);
+      } else {
+        const rep = await verifyAndExecuteDeb(targetDeb, files, parsedProject);
+        if (isInfo) {
+          nextLines.push(...(rep.controlText ?? '').trim().split('\n'));
+        } else if (isContents) {
+          for (const ent of rep.entries) {
+            nextLines.push(`${ent.mode ?? '0644'}  ${String(ent.sizeBytes).padStart(7)}  ${ent.path}`);
+          }
+        } else {
+          nextLines.push(...rep.stdout);
+        }
+        appendLogcat('I', 'PackageInstaller', `adb ${cmd}`);
+      }
     } else if (cmd === 'pm list packages') {
       nextLines.push('package:com.android.settings');
       nextLines.push('package:com.android.shell');
@@ -490,18 +623,24 @@ export const AndroidStudioEmulatorView: React.FC<AndroidStudioEmulatorViewProps>
     } else if (cmd.startsWith('am start')) {
       nextLines.push(`Starting: Intent { cmp=${appPackage}/${selectedEntryFqcn} }`);
       setAdbLines(nextLines);
-      setAdbInput('');
       handleLaunchApp();
       return;
     } else if (cmd === 'logcat -c') {
       setLogcatEntries([]);
       nextLines.push('Logcat buffer limpiado.');
     } else {
-      nextLines.push(`sh: ${cmd}: ejecutado en entorno emulado`);
+      const debMatch = allArtifacts.find(
+        (a) => a.kind === 'deb' && a.path.split('/').pop()?.startsWith(`${cmd}_`)
+      );
+      if (debMatch) {
+        const rep = await verifyAndExecuteDeb(debMatch, files, parsedProject);
+        nextLines.push(...rep.stdout);
+      } else {
+        nextLines.push(`sh: ${cmd}: ejecutado en entorno emulado (usa 'help' para ver comandos)`);
+      }
     }
 
-    setAdbLines(nextLines.slice(-40));
-    setAdbInput('');
+    setAdbLines(nextLines.slice(-45));
   };
 
   const handleTriggerLifecycle = (targetState: LifecycleState) => {
@@ -560,6 +699,10 @@ export const AndroidStudioEmulatorView: React.FC<AndroidStudioEmulatorViewProps>
   const frameHeight = isLandscape
     ? Math.max(300, activeDevice.portraitWidth - 10)
     : activeDevice.portraitHeight;
+
+  const autoScale =
+    stageWidth > 0 ? Math.min(1, Math.max(0.68, (stageWidth - 72) / (frameWidth + 44))) : 1;
+  const activeScale = zoomMode === 'auto' ? autoScale : zoomMode;
 
   const primaryLayout = layouts[0];
 
@@ -621,25 +764,32 @@ export const AndroidStudioEmulatorView: React.FC<AndroidStudioEmulatorViewProps>
           accent: true,
         },
         {
-          id: 'settings',
-          title: 'Ajustes',
-          subtitle: activeDevice.androidVersion,
-          onOpen: () => navigateScreen('settings'),
-          icon: Settings,
+          id: 'pkg-runner',
+          title: 'Paquetes',
+          subtitle: `${packageArtifacts.length} JAR / DEB`,
+          onOpen: () => navigateScreen('pkg-runner'),
+          icon: Package,
         },
         {
           id: 'apk',
           title: 'Inspector APK',
-          subtitle: `${latestRun?.artifacts.length ?? 0} artefactos`,
+          subtitle: `${allArtifacts.length} artefactos`,
           onOpen: () => navigateScreen('apk-inspector'),
           icon: FolderOpen,
         },
         {
           id: 'adb',
           title: 'Terminal ADB',
-          subtitle: 'Shell Linux',
+          subtitle: 'Shell + dpkg/jar',
           onOpen: () => navigateScreen('adb-shell'),
           icon: Terminal,
+        },
+        {
+          id: 'settings',
+          title: 'Ajustes',
+          subtitle: activeDevice.androidVersion,
+          onOpen: () => navigateScreen('settings'),
+          icon: Settings,
         },
       ].filter((a) =>
         launcherSearch.trim()
@@ -853,6 +1003,15 @@ export const AndroidStudioEmulatorView: React.FC<AndroidStudioEmulatorViewProps>
                       </label>
                     );
                   }
+                  if (w.type === 'ProgressBar') {
+                    return (
+                      <div key={w.id} className="space-y-1">
+                        <div className="h-1.5 w-full rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                          <div className="h-full w-2/3 rounded-full bg-emerald-600" />
+                        </div>
+                      </div>
+                    );
+                  }
                   return null;
                 })}
               </div>
@@ -935,6 +1094,7 @@ export const AndroidStudioEmulatorView: React.FC<AndroidStudioEmulatorViewProps>
                 {(
                   [
                     ['CREATED', 'onCreate'],
+                    ['STARTED', 'onStart'],
                     ['RESUMED', 'onResume'],
                     ['PAUSED', 'onPause'],
                     ['STOPPED', 'onStop'],
@@ -1017,8 +1177,127 @@ export const AndroidStudioEmulatorView: React.FC<AndroidStudioEmulatorViewProps>
       );
     }
 
+    if (activeScreen === 'pkg-runner') {
+      return (
+        <div
+          className={`flex-1 flex flex-col min-h-0 overflow-hidden ${
+            androidDarkTheme
+              ? 'bg-slate-950 text-slate-100'
+              : 'bg-slate-50 text-slate-900'
+          }`}
+        >
+          <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 font-semibold text-sm flex items-center justify-between gap-2">
+            <span>Ejecutor .JAR y .DEB</span>
+            <span className="text-[11px] font-mono text-slate-500 tabular-nums">
+              {packageArtifacts.length} paq.
+            </span>
+          </div>
+          <div className="flex-1 overflow-y-auto p-3.5 space-y-2.5 text-xs">
+            {packageArtifacts.length === 0 ? (
+              <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 space-y-2.5">
+                <p className="text-slate-500 dark:text-slate-400">
+                  Compila primero un archivo <span className="font-mono">.jar</span> o <span className="font-mono">.deb</span> para verificarlo y ejecutarlo aquí.
+                </p>
+                <div className="flex flex-wrap gap-1.5">
+                  <button
+                    type="button"
+                    disabled={isRunning}
+                    onClick={() => void onExecuteCommand('./gradlew jar')}
+                    className="px-2.5 py-1.5 rounded bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 font-medium"
+                  >
+                    Compilar .JAR
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isRunning}
+                    onClick={() => void onExecuteCommand('./gradlew packageDeb')}
+                    className="px-2.5 py-1.5 rounded bg-emerald-600 text-white font-medium"
+                  >
+                    Compilar .DEB
+                  </button>
+                </div>
+              </div>
+            ) : (
+              packageArtifacts.map((art) => (
+                <div
+                  key={art.path}
+                  className="p-2.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex items-center justify-between gap-2"
+                >
+                  <div className="min-w-0">
+                    <p className="font-mono text-[11px] font-medium truncate flex items-center gap-1.5">
+                      {art.kind === 'deb' ? (
+                        <Package className="w-3.5 h-3.5 text-sky-600 shrink-0" />
+                      ) : (
+                        <Archive className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                      )}
+                      {art.path.split('/').pop()}
+                    </p>
+                    <p className="text-[10px] text-slate-500 dark:text-slate-400 tabular-nums mt-0.5">
+                      {art.kind.toUpperCase()} · {art.sizeBytes} bytes
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={isVerifyingPkg}
+                    onClick={() => void handleRunPackageArtifact(art)}
+                    className="px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-medium whitespace-nowrap shrink-0"
+                  >
+                    Ejecutar
+                  </button>
+                </div>
+              ))
+            )}
+
+            {pkgReport && (
+              <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold flex items-center gap-1">
+                    {pkgReport.validFormat && pkgReport.executedOk ? (
+                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+                    ) : (
+                      <XCircle className="w-3.5 h-3.5 text-rose-600" />
+                    )}
+                    {pkgReport.artifactPath.split('/').pop()}
+                  </span>
+                  <span className="font-mono text-[10px] text-slate-500 tabular-nums">
+                    {pkgReport.durationMs} ms
+                  </span>
+                </div>
+                <div className="space-y-1">
+                  {pkgReport.checks.map((c) => (
+                    <div key={c.id} className="text-[11px] flex items-start gap-1.5">
+                      {c.passed ? (
+                        <CheckCircle2 className="w-3 h-3 text-emerald-600 shrink-0 mt-0.5" />
+                      ) : (
+                        <XCircle className="w-3 h-3 text-rose-600 shrink-0 mt-0.5" />
+                      )}
+                      <span className="text-slate-600 dark:text-slate-300 break-words">
+                        <strong>{c.label}:</strong> {c.detail}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+                <div className="p-2 rounded bg-slate-950 text-emerald-300 font-mono text-[10px] space-y-0.5 max-h-32 overflow-y-auto">
+                  {pkgReport.stdout.length > 0 ? (
+                    pkgReport.stdout.map((line, i) => (
+                      <div key={i} className="break-words">
+                        {line}
+                      </div>
+                    ))
+                  ) : (
+                    <div className="text-slate-400">
+                      {pkgReport.error ?? 'Sin salida estándar.'}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      );
+    }
+
     if (activeScreen === 'apk-inspector') {
-      const artifacts = latestRun?.artifacts ?? [];
       return (
         <div
           className={`flex-1 flex flex-col min-h-0 overflow-hidden ${
@@ -1031,7 +1310,7 @@ export const AndroidStudioEmulatorView: React.FC<AndroidStudioEmulatorViewProps>
             Inspector de APK y salidas
           </div>
           <div className="flex-1 overflow-y-auto p-3.5 space-y-2 text-xs">
-            {artifacts.length === 0 ? (
+            {allArtifacts.length === 0 ? (
               <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 space-y-2">
                 <p className="text-slate-500 dark:text-slate-400">
                   Aún no hay artefactos compilados en memoria.
@@ -1045,7 +1324,7 @@ export const AndroidStudioEmulatorView: React.FC<AndroidStudioEmulatorViewProps>
                 </button>
               </div>
             ) : (
-              artifacts.map((art) => (
+              allArtifacts.map((art) => (
                 <div
                   key={art.path}
                   className="p-2.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900"
@@ -1069,17 +1348,17 @@ export const AndroidStudioEmulatorView: React.FC<AndroidStudioEmulatorViewProps>
         <div className="flex-1 flex flex-col min-h-0 bg-slate-950 text-emerald-300 font-mono text-[11px]">
           <div className="px-3 py-2 border-b border-slate-800 text-slate-300 font-sans font-semibold text-xs flex items-center justify-between">
             <span>Terminal ADB ({activeDevice.id})</span>
-            <span className="text-[10px] text-slate-400">help para comandos</span>
+            <span className="text-[10px] text-slate-400">help · java -jar · dpkg-deb</span>
           </div>
           <div className="flex-1 overflow-y-auto p-3 space-y-1">
             {adbLines.map((line, i) => (
-              <div key={i} className="break-words">
+              <div key={i} className="break-words whitespace-pre-wrap">
                 {line}
               </div>
             ))}
           </div>
           <form
-            onSubmit={handleAdbCommand}
+            onSubmit={(ev) => void handleAdbCommand(ev)}
             className="p-2 border-t border-slate-800 flex items-center gap-1.5"
           >
             <span className="text-emerald-500">$</span>
@@ -1087,7 +1366,7 @@ export const AndroidStudioEmulatorView: React.FC<AndroidStudioEmulatorViewProps>
               type="text"
               value={adbInput}
               onChange={(e) => setAdbInput(e.target.value)}
-              placeholder="pm list packages | dumpsys battery"
+              placeholder="ls /build | java -jar | dpkg-deb -I"
               className="flex-1 bg-transparent text-slate-100 outline-none text-[11px]"
             />
           </form>
@@ -1237,6 +1516,19 @@ export const AndroidStudioEmulatorView: React.FC<AndroidStudioEmulatorViewProps>
 
           <button
             type="button"
+            onClick={() => {
+              const next: ZoomMode =
+                zoomMode === 'auto' ? 0.85 : zoomMode === 0.85 ? 1 : 'auto';
+              setZoomMode(next);
+            }}
+            title="Escala de pantalla del emulador"
+            className="px-2.5 py-1.5 text-xs font-mono font-medium rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 tabular-nums"
+          >
+            Zoom: {zoomMode === 'auto' ? `Auto (${Math.round(activeScale * 100)}%)` : `${Math.round(zoomMode * 100)}%`}
+          </button>
+
+          <button
+            type="button"
             onClick={handleScreenshot}
             title="Exportar captura de pantalla"
             className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
@@ -1248,10 +1540,13 @@ export const AndroidStudioEmulatorView: React.FC<AndroidStudioEmulatorViewProps>
       </div>
 
       {/* Main Emulator + Android Studio Tool Windows Split */}
-      <div className="flex-1 grid grid-cols-1 xl:grid-cols-12 min-h-0 overflow-hidden">
+      <div className="flex-1 grid grid-cols-1 xl:grid-cols-12 min-h-0 overflow-y-auto xl:overflow-hidden">
         {/* Left/Center: Device Emulator Stage */}
-        <div className="xl:col-span-6 flex flex-col items-center justify-center p-4 overflow-auto bg-slate-100/70 dark:bg-slate-900/40 border-b xl:border-b-0 xl:border-r border-slate-200 dark:border-slate-800">
-          <div className="mb-3 flex items-center gap-2 text-xs text-slate-600 dark:text-slate-400 tabular-nums">
+        <div
+          ref={stageContainerRef}
+          className="xl:col-span-6 flex flex-col items-center justify-start p-3 sm:p-4 overflow-auto bg-slate-100/70 dark:bg-slate-900/40 border-b xl:border-b-0 xl:border-r border-slate-200 dark:border-slate-800"
+        >
+          <div className="mb-2 flex flex-wrap items-center justify-center gap-2 text-xs text-slate-600 dark:text-slate-400 tabular-nums">
             <span className="font-medium text-slate-900 dark:text-slate-100">
               {activeDevice.name}
             </span>
@@ -1263,12 +1558,48 @@ export const AndroidStudioEmulatorView: React.FC<AndroidStudioEmulatorViewProps>
             </span>
           </div>
 
-          <div className="flex items-center gap-2">
-            {/* AVD Hardware Bezel */}
+          <div className="mb-3 inline-flex flex-wrap items-center justify-center gap-1 p-1 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 text-[11px]">
+            {(
+              [
+                ['launcher', 'Inicio'],
+                ['app', 'App'],
+                ['pkg-runner', `Paquetes (${packageArtifacts.length})`],
+                ['adb-shell', 'Terminal ADB'],
+              ] as Array<[EmulatorScreen, string]>
+            ).map(([scr, lbl]) => (
+              <button
+                key={scr}
+                type="button"
+                onClick={() => (scr === 'app' ? handleLaunchApp() : navigateScreen(scr))}
+                className={`px-2.5 py-1 rounded-md font-medium transition-colors whitespace-nowrap ${
+                  activeScreen === scr
+                    ? 'bg-emerald-600 text-white'
+                    : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                }`}
+              >
+                {lbl}
+              </button>
+            ))}
+          </div>
+
+          <div
+            style={{
+              height: `${Math.round(frameHeight * activeScale) + 12}px`,
+            }}
+            className="w-full flex justify-center items-start overflow-visible"
+          >
             <div
-              style={{ width: `${frameWidth}px`, height: `${frameHeight}px` }}
-              className="relative rounded-[28px] p-2.5 bg-slate-900 border border-slate-700 shadow-lg flex flex-col transition-all duration-200"
+              style={{
+                transform: `scale(${activeScale})`,
+                transformOrigin: 'top center',
+              }}
+              className="flex items-center gap-2 py-1"
             >
+              {/* AVD Hardware Bezel */}
+              <div
+                style={{ width: `${frameWidth}px`, height: `${frameHeight}px` }}
+                className="relative rounded-[28px] p-2.5 bg-slate-900 border border-slate-700 shadow-lg flex flex-col transition-all duration-200 shrink-0"
+              >
               {/* Speaker / Camera Notch */}
               <div className="h-3 flex items-center justify-center shrink-0 mb-1">
                 <div className="w-12 h-1 rounded-full bg-slate-700" />
@@ -1449,6 +1780,7 @@ export const AndroidStudioEmulatorView: React.FC<AndroidStudioEmulatorViewProps>
               >
                 -
               </button>
+            </div>
             </div>
           </div>
         </div>
@@ -1795,6 +2127,61 @@ export const AndroidStudioEmulatorView: React.FC<AndroidStudioEmulatorViewProps>
                     </button>
                   ))}
                 </div>
+              </div>
+
+              {/* Accelerometer Shake & Deep Link Controls */}
+              <div className="p-3.5 rounded-lg border border-slate-200 dark:border-slate-800 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
+                    <Vibrate className="w-3.5 h-3.5" />
+                    Sensores e Intent Deep Link
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      appendLogcat(
+                        'I',
+                        'SensorManager',
+                        'TYPE_ACCELEROMETER sacudida detectada (x=14.2, y=-9.8, z=11.4 m/s²)'
+                      );
+                      showAndroidToast('Sacudida (Acelerómetro)');
+                    }}
+                    className="px-2.5 py-1 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 font-medium whitespace-nowrap"
+                  >
+                    Simular sacudida
+                  </button>
+                </div>
+
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    const uri = deepLinkInput.trim();
+                    if (!uri) return;
+                    appendLogcat(
+                      'I',
+                      'ActivityTaskManager',
+                      `START u0 {act=android.intent.action.VIEW dat=${uri} pkg=${appPackage}}`
+                    );
+                    handleLaunchApp();
+                    showAndroidToast(`Deep Link: ${uri}`);
+                  }}
+                  className="flex items-center gap-2"
+                >
+                  <Link2 className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                  <input
+                    type="text"
+                    value={deepLinkInput}
+                    onChange={(e) => setDeepLinkInput(e.target.value)}
+                    placeholder="myapp://ruta?param=1"
+                    className="flex-1 min-w-0 px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 font-mono text-xs"
+                  />
+                  <button
+                    type="submit"
+                    className="px-3 py-1.5 rounded bg-emerald-600 hover:bg-emerald-700 text-white font-medium whitespace-nowrap"
+                  >
+                    Abrir URI
+                  </button>
+                </form>
               </div>
 
               {/* Unit tests runner inside Android Studio */}

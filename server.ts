@@ -3,6 +3,8 @@ import { execFile } from 'child_process';
 import cookieParser from 'cookie-parser';
 import express from 'express';
 import fs from 'fs/promises';
+import http from 'http';
+import JSZip from 'jszip';
 import os from 'os';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -122,18 +124,21 @@ function isSafeBranchName(branch: string): boolean {
   return true;
 }
 
-function githubHeaders(accessToken: string): Record<string, string> {
-  return {
+function githubHeaders(accessToken?: string): Record<string, string> {
+  const headers: Record<string, string> = {
     Accept: 'application/vnd.github+json',
-    Authorization: `Bearer ${accessToken}`,
     'X-GitHub-Api-Version': '2022-11-28',
     'User-Agent': 'Gradle-Studio/1.0',
   };
+  if (accessToken) {
+    headers.Authorization = `Bearer ${accessToken}`;
+  }
+  return headers;
 }
 
 async function githubFetchJson<T>(
   url: string,
-  accessToken: string,
+  accessToken?: string,
   init?: RequestInit
 ): Promise<{ ok: boolean; status: number; data: T }> {
   const controller = new AbortController();
@@ -152,6 +157,175 @@ async function githubFetchJson<T>(
   } finally {
     clearTimeout(timeout);
   }
+}
+
+function isAllowedGitHubDownloadHost(hostname: string): boolean {
+  const h = hostname.toLowerCase();
+  return (
+    h === 'github.com' ||
+    h === 'api.github.com' ||
+    h === 'codeload.github.com' ||
+    h.endsWith('.githubusercontent.com')
+  );
+}
+
+function parseGitHubRepoInput(raw: string): {
+  owner: string;
+  repo: string;
+  branch?: string;
+} | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  const shortMatch = trimmed.match(/^([a-zA-Z0-9-]+)\/([a-zA-Z0-9._-]+?)(?:\.git)?$/);
+  if (shortMatch) {
+    const [, owner, repo] = shortMatch;
+    if (GITHUB_OWNER_RE.test(owner) && GITHUB_REPO_RE.test(repo)) {
+      return { owner, repo };
+    }
+    return null;
+  }
+
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return null;
+    }
+    const host = parsed.hostname.toLowerCase();
+    if (host !== 'github.com' && host !== 'www.github.com') {
+      return null;
+    }
+    const segments = parsed.pathname.split('/').filter(Boolean);
+    if (segments.length < 2) return null;
+    const owner = decodeURIComponent(segments[0]);
+    const repo = decodeURIComponent(segments[1]).replace(/\.git$/i, '');
+    if (!GITHUB_OWNER_RE.test(owner) || !GITHUB_REPO_RE.test(repo)) {
+      return null;
+    }
+    let branch: string | undefined;
+    if (segments[2] === 'tree' && segments.length >= 4) {
+      const candidate = decodeURIComponent(segments.slice(3).join('/'));
+      if (isSafeBranchName(candidate)) {
+        branch = candidate;
+      }
+    }
+    return { owner, repo, branch };
+  } catch {
+    return null;
+  }
+}
+
+const SKIPPED_REPO_DIRS = new Set([
+  '.git',
+  'node_modules',
+  'build',
+  '.gradle',
+  '.idea',
+  '.vscode',
+  'out',
+  'target',
+  '__MACOSX',
+]);
+
+const BINARY_EXT_RE =
+  /\.(jar|aar|apk|aab|class|dex|keystore|jks|png|jpe?g|gif|webp|ico|svg|pdf|zip|tar|gz|tgz|bz2|xz|7z|exe|bin|so|dll|dylib|woff2?|ttf|otf|eot|mp3|mp4|wav|ogg|webm|mov|avi|db|sqlite|lockb)$/i;
+
+function shouldSkipRepoPath(relPath: string): boolean {
+  const clean = relPath.replace(/\\/g, '/').replace(/^\/+/, '');
+  if (!clean) return true;
+  const segments = clean.split('/');
+  const fileName = segments[segments.length - 1] ?? '';
+  if (fileName === '.DS_Store' || fileName === 'Thumbs.db' || fileName.startsWith('._')) {
+    return true;
+  }
+  for (let i = 0; i < segments.length - 1; i++) {
+    if (SKIPPED_REPO_DIRS.has(segments[i])) {
+      return true;
+    }
+  }
+  return BINARY_EXT_RE.test(clean);
+}
+
+async function downloadGitHubZipball(
+  owner: string,
+  repo: string,
+  branch: string,
+  accessToken?: string
+): Promise<{ ok: boolean; status: number; buffer?: Buffer; error?: string }> {
+  const maxBytes = 20 * 1024 * 1024;
+  let currentUrl = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(
+    repo
+  )}/zipball/${encodeURIComponent(branch)}`;
+
+  for (let hop = 0; hop < 4; hop++) {
+    const parsed = new URL(currentUrl);
+    if (parsed.protocol !== 'https:' || !isAllowedGitHubDownloadHost(parsed.hostname)) {
+      return { ok: false, status: 400, error: 'Host de descarga de GitHub no permitido.' };
+    }
+
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 25000);
+    try {
+      const headers: Record<string, string> = {
+        'User-Agent': 'Gradle-Studio/1.0',
+        Accept: 'application/vnd.github+json',
+      };
+      if (accessToken && parsed.hostname.toLowerCase() === 'api.github.com') {
+        headers.Authorization = `Bearer ${accessToken}`;
+      }
+
+      const resp = await fetch(currentUrl, {
+        headers,
+        redirect: 'manual',
+        signal: controller.signal,
+      });
+
+      if (resp.status >= 300 && resp.status < 400) {
+        const location = resp.headers.get('location');
+        if (!location) {
+          return { ok: false, status: 502, error: 'Redirección de descarga sin destino.' };
+        }
+        const nextUrl = new URL(location, currentUrl);
+        if (nextUrl.protocol !== 'https:' || !isAllowedGitHubDownloadHost(nextUrl.hostname)) {
+          return { ok: false, status: 400, error: 'Destino de descarga fuera de GitHub.' };
+        }
+        currentUrl = nextUrl.toString();
+        continue;
+      }
+
+      if (!resp.ok) {
+        return {
+          ok: false,
+          status: resp.status,
+          error: `GitHub respondió con estado ${resp.status} al descargar el repositorio.`,
+        };
+      }
+
+      const contentLength = Number(resp.headers.get('content-length') || 0);
+      if (contentLength > maxBytes) {
+        return {
+          ok: false,
+          status: 413,
+          error: 'El repositorio supera el límite de 20 MB para abrirlo en el navegador.',
+        };
+      }
+
+      const arrBuf = await resp.arrayBuffer();
+      if (arrBuf.byteLength > maxBytes) {
+        return {
+          ok: false,
+          status: 413,
+          error: 'El repositorio supera el límite de 20 MB para abrirlo en el navegador.',
+        };
+      }
+
+      return { ok: true, status: 200, buffer: Buffer.from(arrBuf) };
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
+  return { ok: false, status: 502, error: 'Demasiadas redirecciones al descargar desde GitHub.' };
 }
 
 async function startServer() {
@@ -391,13 +565,15 @@ async function startServer() {
           id: number;
           name: string;
           full_name: string;
+          description?: string | null;
           private: boolean;
           default_branch: string;
           html_url: string;
+          updated_at?: string;
           owner?: { login?: string };
         }>
       >(
-        'https://api.github.com/user/repos?sort=updated&per_page=50&affiliation=owner,collaborator',
+        'https://api.github.com/user/repos?sort=updated&per_page=100&affiliation=owner,collaborator',
         session.entry.accessToken
       );
 
@@ -414,14 +590,261 @@ async function startServer() {
         name: r.name,
         owner: r.owner?.login ?? r.full_name.split('/')[0] ?? '',
         fullName: r.full_name,
+        description: r.description ?? '',
         private: Boolean(r.private),
         defaultBranch: r.default_branch || 'main',
         htmlUrl: r.html_url,
+        updatedAt: r.updated_at ?? '',
       }));
 
       res.json({ repos });
     } catch {
       res.status(504).json({ error: 'Error de red al consultar GitHub.', repos: [] });
+    }
+  });
+
+  // List branches for a GitHub repository
+  app.get('/api/github/branches', async (req, res) => {
+    const session = getSession(req);
+    const owner = String(req.query.owner ?? '').trim();
+    const repo = String(req.query.repo ?? '').trim();
+
+    if (!GITHUB_OWNER_RE.test(owner) || !GITHUB_REPO_RE.test(repo)) {
+      res.status(400).json({ error: 'Parámetros owner o repo inválidos.', branches: [] });
+      return;
+    }
+
+    const token = session?.entry.accessToken;
+    const base = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`;
+
+    try {
+      const [repoResp, branchesResp] = await Promise.all([
+        githubFetchJson<{ default_branch?: string; private?: boolean; html_url?: string; message?: string }>(
+          base,
+          token
+        ),
+        githubFetchJson<Array<{ name: string; commit?: { sha?: string }; protected?: boolean }>>(
+          `${base}/branches?per_page=100`,
+          token
+        ),
+      ]);
+
+      if (!repoResp.ok) {
+        const status = !token && (repoResp.status === 404 || repoResp.status === 401) ? 401 : repoResp.status;
+        res.status(status).json({
+          error:
+            !token && (repoResp.status === 404 || repoResp.status === 401)
+              ? 'Repositorio no encontrado o privado. Conecta tu cuenta de GitHub.'
+              : repoResp.data.message || 'No se pudo consultar el repositorio.',
+          branches: [],
+        });
+        return;
+      }
+
+      const branches = Array.isArray(branchesResp.data)
+        ? branchesResp.data.map((b) => ({
+            name: b.name,
+            sha: b.commit?.sha ?? '',
+            protected: Boolean(b.protected),
+          }))
+        : [];
+
+      res.json({
+        defaultBranch: repoResp.data.default_branch || branches[0]?.name || 'main',
+        private: Boolean(repoResp.data.private),
+        htmlUrl: repoResp.data.html_url || `https://github.com/${owner}/${repo}`,
+        branches,
+      });
+    } catch {
+      res.status(504).json({ error: 'Error de red al obtener ramas desde GitHub.', branches: [] });
+    }
+  });
+
+  // Open / import a GitHub repository into the editor workspace
+  app.post('/api/github/import', async (req, res) => {
+    if (!isAllowedRequestOrigin(req)) {
+      res.status(403).json({ error: 'Origen de solicitud no permitido.' });
+      return;
+    }
+
+    const session = getSession(req);
+    const token = session?.entry.accessToken;
+    const body = req.body as {
+      owner?: unknown;
+      repo?: unknown;
+      repoUrl?: unknown;
+      branch?: unknown;
+    };
+
+    let targetOwner = typeof body.owner === 'string' ? body.owner.trim() : '';
+    let targetRepo = typeof body.repo === 'string' ? body.repo.trim() : '';
+    let urlBranch: string | undefined;
+
+    if (typeof body.repoUrl === 'string' && body.repoUrl.trim()) {
+      const parsedInput = parseGitHubRepoInput(body.repoUrl);
+      if (!parsedInput) {
+        res.status(400).json({
+          error: 'URL o nombre inválido. Usa el formato usuario/repositorio o https://github.com/usuario/repositorio.',
+        });
+        return;
+      }
+      targetOwner = parsedInput.owner;
+      targetRepo = parsedInput.repo;
+      urlBranch = parsedInput.branch;
+    }
+
+    if (!GITHUB_OWNER_RE.test(targetOwner) || !GITHUB_REPO_RE.test(targetRepo)) {
+      res.status(400).json({ error: 'Propietario o nombre de repositorio inválido.' });
+      return;
+    }
+
+    const requestedBranch =
+      typeof body.branch === 'string' && body.branch.trim()
+        ? body.branch.trim()
+        : urlBranch;
+
+    if (requestedBranch && !isSafeBranchName(requestedBranch)) {
+      res.status(400).json({ error: 'Nombre de rama inválido.' });
+      return;
+    }
+
+    const repoApiBase = `https://api.github.com/repos/${encodeURIComponent(
+      targetOwner
+    )}/${encodeURIComponent(targetRepo)}`;
+
+    try {
+      const repoInfo = await githubFetchJson<{
+        name?: string;
+        full_name?: string;
+        private?: boolean;
+        default_branch?: string;
+        html_url?: string;
+        size?: number;
+        owner?: { login?: string };
+        message?: string;
+      }>(repoApiBase, token);
+
+      if (!repoInfo.ok || !repoInfo.data.name) {
+        const needsAuth = !token && (repoInfo.status === 404 || repoInfo.status === 401 || repoInfo.status === 403);
+        res.status(needsAuth ? 401 : repoInfo.status || 404).json({
+          error: needsAuth
+            ? 'No se pudo acceder al repositorio. Si es privado, conecta tu cuenta de GitHub primero.'
+            : repoInfo.data.message || 'Repositorio no encontrado en GitHub.',
+        });
+        return;
+      }
+
+      const resolvedOwner = repoInfo.data.owner?.login ?? targetOwner;
+      const resolvedRepo = repoInfo.data.name;
+      const defaultBranch = repoInfo.data.default_branch || 'main';
+      const targetBranch = requestedBranch || defaultBranch;
+
+      const refResp = await githubFetchJson<{ object?: { sha?: string }; message?: string }>(
+        `${repoApiBase}/git/ref/heads/${encodeURIComponent(targetBranch)}`,
+        token
+      );
+
+      if (!refResp.ok || !refResp.data.object?.sha) {
+        // Check if repository is completely empty
+        const commitsCheck = await githubFetchJson<{ message?: string } | Array<unknown>>(
+          `${repoApiBase}/commits?per_page=1`,
+          token
+        );
+        if (commitsCheck.status === 409) {
+          res.json({
+            ok: true,
+            owner: resolvedOwner,
+            repo: resolvedRepo,
+            fullName: repoInfo.data.full_name || `${resolvedOwner}/${resolvedRepo}`,
+            branch: targetBranch,
+            defaultBranch,
+            commitSha: '',
+            htmlUrl: repoInfo.data.html_url || `https://github.com/${resolvedOwner}/${resolvedRepo}`,
+            private: Boolean(repoInfo.data.private),
+            isEmpty: true,
+            files: [],
+            skippedCount: 0,
+            truncated: false,
+          });
+          return;
+        }
+
+        res.status(refResp.status || 404).json({
+          error: refResp.data.message || `No se encontró la rama '${targetBranch}' en el repositorio.`,
+        });
+        return;
+      }
+
+      const zipDownload = await downloadGitHubZipball(resolvedOwner, resolvedRepo, targetBranch, token);
+      if (!zipDownload.ok || !zipDownload.buffer) {
+        res.status(zipDownload.status || 502).json({
+          error: zipDownload.error || 'No se pudo descargar el contenido del repositorio.',
+        });
+        return;
+      }
+
+      const zip = await JSZip.loadAsync(zipDownload.buffer);
+      const entries = Object.values(zip.files).filter((e) => !e.dir);
+
+      const importedFiles: Array<{ path: string; content: string }> = [];
+      let skippedCount = 0;
+      let truncated = false;
+      let totalTextBytes = 0;
+      const MAX_FILES = 500;
+      const MAX_SINGLE_FILE_BYTES = 512 * 1024;
+      const MAX_TOTAL_TEXT_BYTES = 8 * 1024 * 1024;
+
+      for (const entry of entries) {
+        const rawName = entry.name.replace(/\\/g, '/').replace(/^\/+/, '');
+        const slashIdx = rawName.indexOf('/');
+        const relPath = slashIdx >= 0 ? rawName.slice(slashIdx + 1) : rawName;
+        if (!relPath || shouldSkipRepoPath(relPath)) {
+          skippedCount++;
+          continue;
+        }
+
+        if (importedFiles.length >= MAX_FILES) {
+          truncated = true;
+          skippedCount++;
+          continue;
+        }
+
+        const buf = await entry.async('nodebuffer');
+        if (buf.length > MAX_SINGLE_FILE_BYTES || buf.includes(0)) {
+          skippedCount++;
+          continue;
+        }
+
+        if (totalTextBytes + buf.length > MAX_TOTAL_TEXT_BYTES) {
+          truncated = true;
+          skippedCount++;
+          continue;
+        }
+
+        const content = buf.toString('utf8').replace(/\r\n?/g, '\n');
+        totalTextBytes += buf.length;
+        importedFiles.push({ path: relPath, content });
+      }
+
+      importedFiles.sort((a, b) => a.path.localeCompare(b.path));
+
+      res.json({
+        ok: true,
+        owner: resolvedOwner,
+        repo: resolvedRepo,
+        fullName: repoInfo.data.full_name || `${resolvedOwner}/${resolvedRepo}`,
+        branch: targetBranch,
+        defaultBranch,
+        commitSha: refResp.data.object.sha,
+        htmlUrl: repoInfo.data.html_url || `https://github.com/${resolvedOwner}/${resolvedRepo}`,
+        private: Boolean(repoInfo.data.private),
+        isEmpty: false,
+        files: importedFiles,
+        skippedCount,
+        truncated,
+      });
+    } catch {
+      res.status(504).json({ error: 'Error de red o tiempo de espera al importar el repositorio.' });
     }
   });
 
@@ -448,9 +871,15 @@ async function startServer() {
       branch?: unknown;
       commitMessage?: unknown;
       files?: unknown;
+      deletedPaths?: unknown;
     };
 
-    if (!Array.isArray(body.files) || body.files.length === 0 || body.files.length > 600) {
+    const hasDeletedPaths = Array.isArray(body.deletedPaths) && body.deletedPaths.length > 0;
+    if (
+      !Array.isArray(body.files) ||
+      body.files.length > 600 ||
+      (body.files.length === 0 && (!hasDeletedPaths || body.mode === 'create'))
+    ) {
       res.status(400).json({ error: 'Se requiere una lista válida de archivos del proyecto.' });
       return;
     }
@@ -660,12 +1089,30 @@ async function startServer() {
         return;
       }
 
+      const sanitizedFileSet = new Set(sanitizedFiles.map((f) => f.path));
+      const sanitizedDeletedPaths: string[] = [];
+      if (Array.isArray(body.deletedPaths)) {
+        for (const rawDel of body.deletedPaths.slice(0, 500)) {
+          if (typeof rawDel !== 'string' || rawDel.includes('\0')) continue;
+          const cleanDel = rawDel.replace(/\\/g, '/').replace(/^\/+/, '');
+          if (
+            !cleanDel ||
+            cleanDel.split('/').includes('..') ||
+            cleanDel.startsWith('.git/') ||
+            sanitizedFileSet.has(cleanDel)
+          ) {
+            continue;
+          }
+          sanitizedDeletedPaths.push(cleanDel);
+        }
+      }
+
       // Create Git blobs in bounded batches
-      const blobEntries: Array<{
+      const treeEntries: Array<{
         path: string;
         mode: '100644' | '100755';
         type: 'blob';
-        sha: string;
+        sha: string | null;
       }> = [];
 
       const BATCH_SIZE = 8;
@@ -694,11 +1141,45 @@ async function startServer() {
               path: file.path,
               mode: (file.path === 'gradlew' ? '100755' : '100644') as '100644' | '100755',
               type: 'blob' as const,
-              sha: blobResp.data.sha,
+              sha: blobResp.data.sha as string | null,
             };
           })
         );
-        blobEntries.push(...created);
+        treeEntries.push(...created);
+      }
+
+      if (sanitizedDeletedPaths.length > 0 && body.mode !== 'create') {
+        const baseTreeResp = await githubFetchJson<{
+          tree?: Array<{ path?: string; type?: string }>;
+          truncated?: boolean;
+        }>(`${repoApiBase}/git/trees/${baseTreeSha}?recursive=1`, token);
+
+        const existingPaths = new Set(
+          (baseTreeResp.data.tree ?? [])
+            .filter((t) => t.type === 'blob' && typeof t.path === 'string')
+            .map((t) => t.path!)
+        );
+        for (const delPath of sanitizedDeletedPaths) {
+          if (
+            !baseTreeResp.ok ||
+            baseTreeResp.data.truncated ||
+            existingPaths.has(delPath)
+          ) {
+            treeEntries.push({
+              path: delPath,
+              mode: '100644',
+              type: 'blob',
+              sha: null,
+            });
+          }
+        }
+      }
+
+      if (treeEntries.length === 0) {
+        res.status(400).json({
+          error: 'No hay cambios válidos para confirmar en el árbol Git de GitHub.',
+        });
+        return;
       }
 
       const treeResp = await githubFetchJson<{ sha?: string; message?: string }>(
@@ -709,7 +1190,7 @@ async function startServer() {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             base_tree: baseTreeSha,
-            tree: blobEntries,
+            tree: treeEntries,
           }),
         }
       );
@@ -1174,22 +1655,41 @@ async function startServer() {
     }
   });
 
+  const httpServer = http.createServer(app);
+
   if (IS_PROD) {
     const distDir = path.resolve(__dirname, 'dist');
-    app.use(express.static(distDir));
+    app.use(
+      express.static(distDir, {
+        setHeaders(res, filePath) {
+          if (
+            filePath.endsWith(`${path.sep}sw.js`) ||
+            filePath.endsWith(`${path.sep}manifest.webmanifest`)
+          ) {
+            res.setHeader('Cache-Control', 'no-cache');
+          }
+        },
+      })
+    );
     app.get('*', (_req, res) => {
       res.sendFile(path.join(distDir, 'index.html'));
     });
   } else {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        hmr: false,
+        ws: { server: httpServer },
+        watch: null,
+        allowedHosts: true,
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`Gradle Studio server listening on http://0.0.0.0:${PORT}`);
   });
 }

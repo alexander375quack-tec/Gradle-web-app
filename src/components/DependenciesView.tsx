@@ -82,7 +82,7 @@ export const DependenciesView: React.FC<DependenciesViewProps> = ({
   };
 
   return (
-    <div className="flex-1 overflow-y-auto p-6 space-y-8 bg-white dark:bg-slate-950">
+    <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-6 sm:space-y-8 bg-white dark:bg-slate-950">
       <div className="pb-4 border-b border-slate-200 dark:border-slate-800">
         <h1 className="text-xl font-semibold text-slate-900 dark:text-slate-100">
           Dependencias y Maven Central
@@ -149,8 +149,8 @@ export const DependenciesView: React.FC<DependenciesViewProps> = ({
           )}
 
           {results.length > 0 ? (
-            <div className="border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">
-              <table className="w-full text-left border-collapse text-xs">
+            <div className="border border-slate-200 dark:border-slate-800 rounded-lg overflow-x-auto">
+              <table className="w-full min-w-[460px] text-left border-collapse text-xs">
                 <thead>
                   <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/60 text-slate-600 dark:text-slate-400">
                     <th className="py-2.5 px-4 font-medium">Coordenada Maven</th>

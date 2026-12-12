@@ -764,7 +764,7 @@ export class GradleBuildEngine {
         module: mod.modulePath,
         group: 'Distribution',
         description: 'Compila y empaqueta un paquete instalador Debian (.deb) opcional.',
-        dependsOn: isAndroid ? [`${prefix}assembleDebug`] : [`${prefix}classes`],
+        dependsOn: isAndroid ? [`${prefix}assembleDebug`, `${prefix}jar`] : [`${prefix}jar`],
         inputs: [`${mod.dirPrefix}build/`],
         outputs: [`${mod.dirPrefix}build/outputs/deb/`],
       });
@@ -2471,6 +2471,7 @@ ${results
         const detectedMain =
           mod.mainClass ??
           compiledMain.find((c) => c.methods.some((m) => m.name === 'main'))?.fqcn ??
+          compiledMain.find((c) => c.methods.some((m) => m.name === 'onCreate'))?.fqcn ??
           null;
 
         const manifestContent = [
@@ -2488,8 +2489,9 @@ ${results
 
         const modArtifacts = artifacts.filter(
           (a) =>
-            a.path.startsWith(`${mod.dirPrefix}build/classes/`) ||
-            a.path.startsWith(`${mod.dirPrefix}build/resources/`)
+            a.path.startsWith(`${mod.dirPrefix}build/classes/java/main/`) ||
+            a.path.startsWith(`${mod.dirPrefix}build/classes/kotlin/main/`) ||
+            a.path.startsWith(`${mod.dirPrefix}build/resources/main/`)
         );
         for (const art of modArtifacts) {
           const internalPath = art.path
@@ -2646,20 +2648,18 @@ con Android SDK local o mediante el flujo de GitHub Actions incluido.
         const apkArtifact = artifacts.find(
           (a) => a.kind === 'apk' && a.path.startsWith(mod.dirPrefix)
         );
-        const classArtifacts = artifacts.filter(
-          (a) => a.kind === 'class' && a.path.startsWith(`${mod.dirPrefix}build/classes/`)
+        const jarArtifact = artifacts.find(
+          (a) =>
+            a.kind === 'jar' &&
+            a.path.startsWith(`${mod.dirPrefix}build/libs/`) &&
+            !a.path.endsWith('-sources.jar')
         );
-
-        const controlText = [
-          `Package: ${debPkgName}`,
-          `Version: ${debVersion}`,
-          'Section: utils',
-          'Priority: optional',
-          'Architecture: all',
-          'Maintainer: Gradle Studio <builder@gradlestudio.local>',
-          `Description: Paquete Debian compilado desde ${parsed.rootProjectName} (${mod.modulePath || ':root'})`,
-          '',
-        ].join('\n');
+        const classArtifacts = artifacts.filter(
+          (a) =>
+            a.kind === 'class' &&
+            (a.path.startsWith(`${mod.dirPrefix}build/classes/java/main/`) ||
+              a.path.startsWith(`${mod.dirPrefix}build/classes/kotlin/main/`))
+        );
 
         const dataEntries: Array<{ path: string; content: string | Uint8Array; mode?: string }> = [];
         if (apkArtifact && apkArtifact.binaryBase64) {
@@ -2669,6 +2669,18 @@ con Android SDK local o mediante el flujo de GitHub Actions incluido.
           const apkName = apkArtifact.path.split('/').pop() ?? 'app-debug.apk';
           dataEntries.push({
             path: `usr/share/${debPkgName}/${apkName}`,
+            content: bytes,
+            mode: '0000644',
+          });
+        }
+        let jarFileName: string | null = null;
+        if (jarArtifact && jarArtifact.binaryBase64) {
+          const bin = atob(jarArtifact.binaryBase64);
+          const bytes = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+          jarFileName = jarArtifact.path.split('/').pop() ?? `${debPkgName}.jar`;
+          dataEntries.push({
+            path: `usr/share/${debPkgName}/${jarFileName}`,
             content: bytes,
             mode: '0000644',
           });
@@ -2684,9 +2696,19 @@ con Android SDK local o mediante el flujo de GitHub Actions incluido.
           });
         }
 
-        const launcherScript = `#!/bin/sh
-# Lanzador generado por Gradle Studio para ${debPkgName} ${debVersion}
-echo "Paquete ${debPkgName} v${debVersion} instalado en /usr/lib/${debPkgName}"
+        const launcherScript = jarFileName
+          ? `#!/bin/sh
+set -eu
+APP_SHARE="\${APP_SHARE:-/usr/share/${debPkgName}}"
+JAR_PATH="$APP_SHARE/${jarFileName}"
+if command -v java >/dev/null 2>&1 && [ -f "$JAR_PATH" ]; then
+  exec java -jar "$JAR_PATH" "$@"
+fi
+echo "${debPkgName} v${debVersion} · JAR=${jarFileName} · clases=${compiledMain.length}"
+`
+          : `#!/bin/sh
+set -eu
+echo "Paquete ${debPkgName} v${debVersion} instalado en /usr/lib/${debPkgName} (clases=${compiledMain.length})"
 `;
         dataEntries.push({
           path: `usr/bin/${debPkgName}`,
@@ -2695,9 +2717,30 @@ echo "Paquete ${debPkgName} v${debVersion} instalado en /usr/lib/${debPkgName}"
         });
         dataEntries.push({
           path: `usr/share/doc/${debPkgName}/README.txt`,
-          content: `Proyecto: ${parsed.rootProjectName}\nMódulo: ${mod.modulePath || ':root'}\nVersión: ${debVersion}\nClases incluidas: ${compiledMain.length}\n`,
+          content: `Proyecto: ${parsed.rootProjectName}\nMódulo: ${mod.modulePath || ':root'}\nVersión: ${debVersion}\nJAR: ${jarFileName ?? 'ninguno'}\nClases incluidas: ${compiledMain.length}\n`,
           mode: '0000644',
         });
+
+        const encoderForSize = new TextEncoder();
+        const totalUnpackedBytes = dataEntries.reduce(
+          (sum, item) =>
+            sum + (typeof item.content === 'string' ? encoderForSize.encode(item.content).length : item.content.length),
+          0
+        );
+        const installedSizeKb = Math.max(1, Math.ceil(totalUnpackedBytes / 1024));
+
+        const controlText = [
+          `Package: ${debPkgName}`,
+          `Version: ${debVersion}`,
+          'Section: utils',
+          'Priority: optional',
+          'Architecture: all',
+          `Installed-Size: ${installedSizeKb}`,
+          ...(jarFileName ? ['Depends: default-jre-headless | java17-runtime-headless'] : []),
+          'Maintainer: Gradle Studio <builder@gradlestudio.local>',
+          `Description: Paquete Debian compilado desde ${parsed.rootProjectName} (${mod.modulePath || ':root'})`,
+          '',
+        ].join('\n');
 
         const { base64, sizeBytes, extSuffix } = await buildDebArchiveBase64({
           controlText,
@@ -2958,8 +3001,9 @@ ${modClasses
         } else {
           const compiledMainArt = artifacts.filter(
             (a) =>
-              a.path.startsWith(`${mod.dirPrefix}build/classes/`) ||
-              a.path.startsWith(`${mod.dirPrefix}build/resources/`)
+              a.path.startsWith(`${mod.dirPrefix}build/classes/java/main/`) ||
+              a.path.startsWith(`${mod.dirPrefix}build/classes/kotlin/main/`) ||
+              a.path.startsWith(`${mod.dirPrefix}build/resources/main/`)
           );
           for (const art of compiledMainArt) {
             const internal = art.path

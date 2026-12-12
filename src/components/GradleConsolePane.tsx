@@ -117,11 +117,11 @@ export const GradleConsolePane: React.FC<GradleConsolePaneProps> = ({
   return (
     <section
       aria-label="Consola y resultados de compilación Gradle"
-      className="h-[300px] shrink-0 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 flex flex-col"
+      className="flex-1 lg:flex-none lg:h-[300px] min-h-0 shrink-0 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 flex flex-col"
     >
       {/* Console Tab Bar + Build Flags */}
-      <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2 border-b border-slate-200 dark:border-slate-800">
-        <div className="flex items-center gap-1">
+      <div className="flex flex-wrap items-center justify-between gap-2 px-3 sm:px-4 py-2 border-b border-slate-200 dark:border-slate-800">
+        <div className="flex items-center gap-1 overflow-x-auto max-w-full">
           <button
             type="button"
             onClick={() => setConsoleTab('output')}
@@ -169,7 +169,7 @@ export const GradleConsolePane: React.FC<GradleConsolePaneProps> = ({
         </div>
 
         {/* Interactive CLI flags */}
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex items-center gap-1.5 sm:gap-2 overflow-x-auto max-w-full">
           {flagOptions.map((opt) => (
             <button
               key={opt.key}
@@ -219,7 +219,7 @@ export const GradleConsolePane: React.FC<GradleConsolePaneProps> = ({
               onExecuteCommand(e.target.value);
             }
           }}
-          className="px-2.5 py-1.5 text-xs font-mono rounded-md border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-slate-700 dark:text-slate-200 focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600"
+          className="max-w-full px-2.5 py-1.5 text-xs font-mono rounded-md border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-slate-700 dark:text-slate-200 focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600"
         >
           {subcommandPresets.map((preset) => (
             <option key={preset.label} value={preset.value}>
@@ -288,7 +288,8 @@ export const GradleConsolePane: React.FC<GradleConsolePaneProps> = ({
               No se ejecutaron pruebas unitarias en esta compilación. Ejecuta <span className="text-slate-900 dark:text-slate-200">./gradlew test</span>.
             </div>
           ) : (
-            <table className="w-full text-left border-collapse">
+            <div className="overflow-x-auto">
+              <table className="w-full min-w-[460px] text-left border-collapse">
               <thead>
                 <tr className="border-b border-slate-200 dark:border-slate-800 text-slate-500 dark:text-slate-400">
                   <th className="py-1.5 pr-4 font-medium">Estado</th>
@@ -328,7 +329,8 @@ export const GradleConsolePane: React.FC<GradleConsolePaneProps> = ({
                   </tr>
                 ))}
               </tbody>
-            </table>
+              </table>
+            </div>
           )
         ) : consoleTab === 'problems' ? (
           latestRun.diagnostics.length === 0 ? (
@@ -357,7 +359,8 @@ export const GradleConsolePane: React.FC<GradleConsolePaneProps> = ({
             </div>
           )
         ) : (
-          <table className="w-full text-left border-collapse">
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[520px] text-left border-collapse">
             <thead>
               <tr className="border-b border-slate-200 dark:border-slate-800 text-slate-500 dark:text-slate-400">
                 <th className="py-1.5 pr-4 font-medium">Tarea</th>
@@ -401,7 +404,8 @@ export const GradleConsolePane: React.FC<GradleConsolePaneProps> = ({
                 </tr>
               ))}
             </tbody>
-          </table>
+            </table>
+          </div>
         )}
       </div>
     </section>

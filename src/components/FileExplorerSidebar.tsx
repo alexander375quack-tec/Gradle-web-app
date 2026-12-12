@@ -7,11 +7,13 @@ import {
   Folder,
   FolderOpen,
   FolderUp,
+  GitBranch,
   List,
   Play,
   Plus,
   Trash2,
   Upload,
+  X,
 } from 'lucide-react';
 import { GradleTaskNode, ProjectFile, ProjectTemplate } from '../gradle/types';
 
@@ -27,9 +29,12 @@ interface FileExplorerSidebarProps {
   onImportZip: (file: File) => void;
   onImportFolder: (fileList: FileList) => void;
   onExportZip: () => void;
+  onOpenGitHubRepos?: () => void;
   tasks: GradleTaskNode[];
   onRunTask: (taskId: string) => void;
   isRunning: boolean;
+  className?: string;
+  onCloseDrawer?: () => void;
 }
 
 interface FolderTreeNode {
@@ -99,9 +104,12 @@ export const FileExplorerSidebar: React.FC<FileExplorerSidebarProps> = ({
   onImportZip,
   onImportFolder,
   onExportZip,
+  onOpenGitHubRepos,
   tasks,
   onRunTask,
   isRunning,
+  className,
+  onCloseDrawer,
 }) => {
   const [newFileOpen, setNewFileOpen] = useState(false);
   const [newFilePath, setNewFilePath] = useState('src/main/java/com/ejemplo/app/Nuevo.java');
@@ -259,7 +267,27 @@ export const FileExplorerSidebar: React.FC<FileExplorerSidebarProps> = ({
   };
 
   return (
-    <aside className="w-full lg:w-[272px] shrink-0 border-b lg:border-b-0 lg:border-r border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/60 flex flex-col min-h-0">
+    <aside
+      className={
+        className ??
+        'w-full lg:w-[272px] shrink-0 border-b lg:border-b-0 lg:border-r border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/60 flex flex-col min-h-0'
+      }
+    >
+      {onCloseDrawer && (
+        <div className="flex items-center justify-between px-4 py-3 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950">
+          <span className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+            Explorador del proyecto
+          </span>
+          <button
+            type="button"
+            onClick={onCloseDrawer}
+            aria-label="Cerrar explorador"
+            className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-md text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+          >
+            <X className="w-4 h-4" aria-hidden="true" />
+          </button>
+        </div>
+      )}
       {/* Template selector & Project Import/Export actions */}
       <div className="p-4 border-b border-slate-200 dark:border-slate-800 space-y-2.5">
         <label
@@ -309,6 +337,20 @@ export const FileExplorerSidebar: React.FC<FileExplorerSidebarProps> = ({
             <Download className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
             Exportar
           </button>
+        </div>
+
+        {onOpenGitHubRepos && (
+          <button
+            type="button"
+            onClick={onOpenGitHubRepos}
+            className="w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-2 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap"
+          >
+            <GitBranch className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" aria-hidden="true" />
+            Abrir repositorio GitHub
+          </button>
+        )}
+
+        <div className="hidden">
           <input
             ref={zipInputRef}
             type="file"
