@@ -30,6 +30,7 @@ import {
   listWorkflowPaths,
 } from '../gradle/workflows';
 import { isTrustedOAuthOrigin } from '../lib/oauthOrigin';
+import { importPublicGitHubRepoFromBrowser } from '../lib/publicGitHubImport';
 
 interface GitHubUser {
   login: string;
@@ -145,6 +146,7 @@ export const GitHubPanel: React.FC<GitHubPanelProps> = ({
   onOpenFileInEditor,
 }) => {
   const [authStatus, setAuthStatus] = useState<AuthStatusResponse | null>(null);
+  const [backendAvailable, setBackendAvailable] = useState<boolean>(true);
   const [isLoadingAuth, setIsLoadingAuth] = useState(true);
   const [isConnecting, setIsConnecting] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
@@ -230,16 +232,21 @@ export const GitHubPanel: React.FC<GitHubPanelProps> = ({
     setIsLoadingAuth(true);
     try {
       const resp = await fetch('/api/auth/status');
-      if (resp.ok) {
+      const contentType = resp.headers.get('content-type') ?? '';
+      if (resp.ok && contentType.includes('application/json')) {
         const data = (await resp.json()) as AuthStatusResponse;
+        setBackendAvailable(true);
         setAuthStatus(data);
         if (!data.connected) {
           setOpenSourceMode('url');
         }
       } else {
+        setBackendAvailable(false);
+        setAuthStatus(null);
         setOpenSourceMode('url');
       }
     } catch {
+      setBackendAvailable(false);
       setOpenSourceMode('url');
     } finally {
       setIsLoadingAuth(false);
@@ -445,29 +452,54 @@ export const GitHubPanel: React.FC<GitHubPanelProps> = ({
     setImportNotice(null);
     setIsImportingRepo(true);
     try {
-      const resp = await fetch('/api/github/import', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(params),
-      });
-      const data = (await resp.json().catch(() => ({}))) as
-        | (ImportedGitHubRepoPayload & { ok?: boolean; error?: string })
-        | { error?: string };
+      if (backendAvailable) {
+        const resp = await fetch('/api/github/import', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(params),
+        });
+        const contentType = resp.headers.get('content-type') ?? '';
+        if (resp.status !== 404 && contentType.includes('application/json')) {
+          const data = (await resp.json().catch(() => ({}))) as
+            | (ImportedGitHubRepoPayload & { ok?: boolean; error?: string })
+            | { error?: string };
 
-      if (!resp.ok || !('ok' in data && data.ok)) {
-        setImportError(data.error ?? 'No se pudo abrir el repositorio desde GitHub.');
-        return;
+          if (!resp.ok || !('ok' in data && data.ok)) {
+            setImportError(
+              data.error ?? 'No se pudo abrir el repositorio desde GitHub.'
+            );
+            return;
+          }
+
+          const payload = data as ImportedGitHubRepoPayload;
+          setImportNotice(
+            `Repositorio ${payload.fullName} (${payload.branch}) abierto con ${payload.files.length} archivos editables${
+              payload.skippedCount
+                ? ` (${payload.skippedCount} binarios/ignorados omitidos)`
+                : ''
+            }.`
+          );
+          onOpenGitHubRepository(payload);
+          return;
+        }
+        setBackendAvailable(false);
       }
 
-      const payload = data as ImportedGitHubRepoPayload;
+      const payload = await importPublicGitHubRepoFromBrowser(params);
       setImportNotice(
         `Repositorio ${payload.fullName} (${payload.branch}) abierto con ${payload.files.length} archivos editables${
-          payload.skippedCount ? ` (${payload.skippedCount} binarios/ignorados omitidos)` : ''
+          payload.skippedCount
+            ? ` (${payload.skippedCount} binarios/ignorados omitidos)`
+            : ''
         }.`
       );
       onOpenGitHubRepository(payload);
-    } catch {
-      setImportError('Error de red al descargar el repositorio desde GitHub.');
+    } catch (err) {
+      setImportError(
+        err instanceof Error
+          ? err.message
+          : 'Error de red al descargar el repositorio desde GitHub.'
+      );
     } finally {
       setIsImportingRepo(false);
     }
@@ -794,12 +826,16 @@ export const GitHubPanel: React.FC<GitHubPanelProps> = ({
               <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
                 {isLoadingAuth
                   ? 'Verificando sesión de GitHub...'
+                  : !backendAvailable
+                  ? 'Modo estático sin servidor (GitHub Pages)'
                   : authStatus?.connected && authStatus.user
                   ? `Conectado como @${authStatus.user.login}`
                   : 'Cuenta de GitHub no conectada'}
               </h2>
               <p className="text-xs text-slate-600 dark:text-slate-400">
-                {authStatus?.connected
+                {!backendAvailable
+                  ? 'GitHub Pages solo aloja archivos estáticos. Puedes abrir y editar repositorios públicos por URL aquí y exportar el proyecto en ZIP; para iniciar sesión OAuth y subir commits necesitas ejecutar el servidor Node.js (server.ts).'
+                  : authStatus?.connected
                   ? 'Puedes abrir repositorios públicos y privados, editarlos y subir commits.'
                   : 'Inicia sesión para abrir repositorios privados y volver a subir tus cambios.'}
               </p>
@@ -807,7 +843,11 @@ export const GitHubPanel: React.FC<GitHubPanelProps> = ({
           </div>
 
           <div className="flex items-center gap-2">
-            {authStatus?.connected ? (
+            {!backendAvailable ? (
+              <span className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[11px] font-medium rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 text-amber-800 dark:text-amber-300">
+                Solo lectura pública en navegador
+              </span>
+            ) : authStatus?.connected ? (
               <button
                 type="button"
                 onClick={() => void handleDisconnect()}
@@ -830,7 +870,7 @@ export const GitHubPanel: React.FC<GitHubPanelProps> = ({
           </div>
         </div>
 
-        {authStatus && !authStatus.connected && (
+        {backendAvailable && authStatus && !authStatus.connected && (
           <div className="p-3.5 rounded-md border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/40 text-xs text-slate-700 dark:text-slate-300 space-y-2">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="font-medium">
