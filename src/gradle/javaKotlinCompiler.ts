@@ -37,6 +37,9 @@ const STANDARD_IMPORT_PREFIXES = [
   'dalvik.',
   'kotlin.',
   'kotlinx.',
+  'org.jetbrains.compose.',
+  'androidx.compose.',
+  'androidx.activity.',
 ];
 
 const PACKAGE_TO_DEPENDENCY_HINTS: Array<{ importPrefix: string; depMatchers: string[] }> = [
@@ -47,7 +50,7 @@ const PACKAGE_TO_DEPENDENCY_HINTS: Array<{ importPrefix: string; depMatchers: st
   { importPrefix: 'org.slf4j', depMatchers: ['slf4j', 'spring-boot-starter', 'logback'] },
   { importPrefix: 'com.google.common', depMatchers: ['guava'] },
   { importPrefix: 'org.springframework', depMatchers: ['spring-boot', 'spring-'] },
-  { importPrefix: 'androidx.', depMatchers: ['androidx.', 'core-ktx', 'appcompat', 'material', 'compose'] },
+  { importPrefix: 'androidx.', depMatchers: ['androidx.', 'core-ktx', 'appcompat', 'material', 'compose', 'activity'] },
   { importPrefix: 'com.google.android.material', depMatchers: ['material'] },
   { importPrefix: 'okhttp3', depMatchers: ['okhttp'] },
   { importPrefix: 'retrofit2', depMatchers: ['retrofit'] },

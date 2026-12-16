@@ -550,6 +550,26 @@ export default function App() {
     setActiveView('editor');
   };
 
+  const handleOpenKotlinKmp = () => {
+    handleSelectTemplate('gradle-studio-kmp');
+    setActiveView('editor');
+  };
+
+  const handleDownloadKotlinKmpZip = async () => {
+    const kmpTemplate = PROJECT_TEMPLATES.find((t) => t.id === 'gradle-studio-kmp');
+    if (!kmpTemplate) return;
+    const blob = await gradleEngine.exportProjectZip(
+      kmpTemplate.files,
+      'gradle-studio-kmp'
+    );
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'gradle-studio-kmp-kotlin.zip';
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
   const handleRunRemoteBuild = async (task: 'assembleDebug' | 'build' | 'jar') => {
     setIsRemoteBuilding(true);
     setRemoteError(null);
@@ -820,7 +840,11 @@ export default function App() {
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
-          <PWAInstallControl compact />
+          <PWAInstallControl
+            compact
+            onOpenKotlinKmp={handleOpenKotlinKmp}
+            onDownloadKotlinKmpZip={() => void handleDownloadKotlinKmpZip()}
+          />
           <button
             type="button"
             onClick={() => setDarkMode((prev) => !prev)}

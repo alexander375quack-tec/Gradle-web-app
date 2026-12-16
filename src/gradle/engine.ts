@@ -216,21 +216,26 @@ export class GradleBuildEngine {
 
     const srcPrefix = `${mod.dirPrefix}src/`;
     const testPrefix = `${mod.dirPrefix}src/test/`;
+    const commonTestPrefix = `${mod.dirPrefix}src/commonTest/`;
+    const desktopTestPrefix = `${mod.dirPrefix}src/desktopTest/`;
+    const androidUnitTestPrefix = `${mod.dirPrefix}src/androidUnitTest/`;
     const androidTestPrefix = `${mod.dirPrefix}src/androidTest/`;
+    const isTestPath = (p: string) =>
+      p.startsWith(testPrefix) ||
+      p.startsWith(commonTestPrefix) ||
+      p.startsWith(desktopTestPrefix) ||
+      p.startsWith(androidUnitTestPrefix) ||
+      p.startsWith(androidTestPrefix);
+
     const plainSrc = files.filter(
-      (f) =>
-        f.path.startsWith(srcPrefix) &&
-        !f.path.startsWith(testPrefix) &&
-        !f.path.startsWith(androidTestPrefix) &&
-        matchesExt(f.path)
+      (f) => f.path.startsWith(srcPrefix) && !isTestPath(f.path) && matchesExt(f.path)
     );
     if (plainSrc.length > 0) return plainSrc;
 
     return files.filter(
       (f) =>
         f.path.startsWith(mod.dirPrefix) &&
-        !f.path.startsWith(testPrefix) &&
-        !f.path.startsWith(androidTestPrefix) &&
+        !isTestPath(f.path) &&
         !f.path.startsWith(`${mod.dirPrefix}test/`) &&
         !f.path.startsWith(`${mod.dirPrefix}build/`) &&
         !f.path.includes('/build/') &&
@@ -240,7 +245,13 @@ export class GradleBuildEngine {
 
   private findModuleTestSources(files: ProjectFile[], mod: ParsedModule): ProjectFile[] {
     const matchesTestExt = (p: string) => p.endsWith('.java') || p.endsWith('.kt');
-    const prefixes = [`${mod.dirPrefix}src/test/`, `${mod.dirPrefix}test/`];
+    const prefixes = [
+      `${mod.dirPrefix}src/test/`,
+      `${mod.dirPrefix}src/commonTest/`,
+      `${mod.dirPrefix}src/desktopTest/`,
+      `${mod.dirPrefix}src/androidUnitTest/`,
+      `${mod.dirPrefix}test/`,
+    ];
     return files.filter(
       (f) => prefixes.some((pre) => f.path.startsWith(pre)) && matchesTestExt(f.path)
     );
@@ -254,7 +265,9 @@ export class GradleBuildEngine {
 
   private buildAndroidExecContext(files: ProjectFile[], mod: ParsedModule) {
     const manifestFile = files.find(
-      (f) => f.path === `${mod.dirPrefix}src/main/AndroidManifest.xml`
+      (f) =>
+        f.path === `${mod.dirPrefix}src/main/AndroidManifest.xml` ||
+        f.path === `${mod.dirPrefix}src/androidMain/AndroidManifest.xml`
     );
     const manifestPkg = manifestFile?.content.match(/package\s*=\s*['"]([^'"]+)['"]/)?.[1];
     const applicationId =
@@ -301,7 +314,12 @@ export class GradleBuildEngine {
       const isAndroid = Boolean(
         mod.androidConfig ||
           mod.plugins.some((p) => p.id.toLowerCase().includes('android')) ||
-          (files && files.some((f) => f.path === `${mod.dirPrefix}src/main/AndroidManifest.xml`))
+          (files &&
+            files.some(
+              (f) =>
+                f.path === `${mod.dirPrefix}src/main/AndroidManifest.xml` ||
+                f.path === `${mod.dirPrefix}src/androidMain/AndroidManifest.xml`
+            ))
       );
       const hasKotlinFiles = files
         ? files.some((f) => f.path.startsWith(mod.dirPrefix) && f.path.endsWith('.kt'))

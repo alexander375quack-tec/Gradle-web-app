@@ -1,0 +1,92 @@
+name: Build Gradle Studio Kotlin (Android APK + PC Installers)
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-android-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout proyecto Kotlin
+        uses: actions/checkout@v4
+
+      - name: Configurar JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Preparar Gradle Wrapper
+        run: |
+          if [ ! -f "./gradlew" ]; then
+            gradle wrapper --gradle-version 8.11.1
+          fi
+          chmod +x gradlew
+
+      - name: Compilar APK instalable (Android)
+        run: ./gradlew :composeApp:assembleDebug --no-daemon
+
+      - name: Subir APK Android
+        uses: actions/upload-artifact@v4
+        with:
+          name: gradle-studio-android-apk
+          path: composeApp/build/outputs/apk/debug/*.apk
+
+  build-desktop-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout proyecto Kotlin
+        uses: actions/checkout@v4
+
+      - name: Configurar JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Preparar Gradle Wrapper
+        run: |
+          if [ ! -f "./gradlew" ]; then
+            gradle wrapper --gradle-version 8.11.1
+          fi
+          chmod +x gradlew
+
+      - name: Empaquetar instalador Linux (.deb) y JAR
+        run: ./gradlew :composeApp:packageDeb :composeApp:desktopJar --no-daemon
+
+      - name: Subir instalador Linux (.deb)
+        uses: actions/upload-artifact@v4
+        with:
+          name: gradle-studio-linux-deb
+          path: |
+            composeApp/build/compose/binaries/main/deb/*.deb
+            composeApp/build/libs/*.jar
+
+  build-desktop-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout proyecto Kotlin
+        uses: actions/checkout@v4
+
+      - name: Configurar JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Preparar Gradle Wrapper
+        run: |
+          if (!(Test-Path "./gradlew")) {
+            gradle wrapper --gradle-version 8.11.1
+          }
+
+      - name: Empaquetar instalador Windows (.msi)
+        run: .\gradlew.bat :composeApp:packageMsi --no-daemon
+
+      - name: Subir instalador Windows (.msi)
+        uses: actions/upload-artifact@v4
+        with:
+          name: gradle-studio-windows-msi
+          path: composeApp/build/compose/binaries/main/msi/*.msi

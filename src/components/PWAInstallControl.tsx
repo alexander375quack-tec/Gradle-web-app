@@ -10,14 +10,16 @@ import {
 import { useOnlineStatus } from '../hooks/useOnlineStatus';
 import { usePWAInstall } from '../hooks/usePWAInstall';
 
-export const PWAInstallControl: React.FC<{ compact?: boolean }> = ({
-  compact = false,
-}) => {
+export const PWAInstallControl: React.FC<{
+  compact?: boolean;
+  onOpenKotlinKmp?: () => void;
+  onDownloadKotlinKmpZip?: () => void;
+}> = ({ compact = false, onOpenKotlinKmp, onDownloadKotlinKmpZip }) => {
   const { isInstallable, isInstalled, platform, isInIframe, install } =
     usePWAInstall();
   const [guideOpen, setGuideOpen] = useState(false);
 
-  if (isInstalled) {
+  if (isInstalled && !onOpenKotlinKmp && !onDownloadKotlinKmpZip) {
     return null;
   }
 
@@ -138,14 +140,53 @@ export const PWAInstallControl: React.FC<{ compact?: boolean }> = ({
               )}
             </div>
 
-            {isInstallable && (
+            {isInstallable && !isInstalled && (
               <button
                 type="button"
                 onClick={() => void install().then((ok) => ok && setGuideOpen(false))}
                 className="w-full min-h-[44px] rounded-lg bg-emerald-600 text-white text-xs font-semibold hover:bg-emerald-700 transition-colors"
               >
-                Instalar ahora
+                Instalar ahora (PWA)
               </button>
+            )}
+
+            {(onOpenKotlinKmp || onDownloadKotlinKmpZip) && (
+              <div className="p-3.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/50 space-y-2.5 text-xs">
+                <div>
+                  <div className="font-semibold text-slate-900 dark:text-slate-100">
+                    Versión nativa en Kotlin Multiplatform (Móvil + PC)
+                  </div>
+                  <p className="text-slate-600 dark:text-slate-400 mt-0.5 leading-5">
+                    Compila esta app en Kotlin + Jetpack Compose para generar instalador Android (.apk) y escritorio (.deb, .msi, .dmg, .jar).
+                  </p>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  {onOpenKotlinKmp && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onOpenKotlinKmp();
+                        setGuideOpen(false);
+                      }}
+                      className="flex-1 min-w-[140px] py-2 px-3 rounded-lg bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-950 font-semibold hover:opacity-90 transition-opacity"
+                    >
+                      Abrir proyecto Kotlin
+                    </button>
+                  )}
+                  {onDownloadKotlinKmpZip && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onDownloadKotlinKmpZip();
+                        setGuideOpen(false);
+                      }}
+                      className="flex-1 min-w-[140px] py-2 px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-800 dark:text-slate-100 font-medium hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+                    >
+                      Descargar ZIP Kotlin + CI
+                    </button>
+                  )}
+                </div>
+              </div>
             )}
           </div>
         </div>

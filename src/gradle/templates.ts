@@ -1,4 +1,19 @@
 import { ProjectTemplate } from './types';
+import kmpSettingsGradle from '../../kotlin-multiplatform/settings.gradle.kts?raw';
+import kmpGradleProps from '../../kotlin-multiplatform/gradle.properties?raw';
+import kmpLibsVersions from '../../kotlin-multiplatform/gradle/libs.versions.toml?raw';
+import kmpRootBuildGradle from '../../kotlin-multiplatform/build.gradle.kts?raw';
+import kmpComposeBuildGradle from '../../kotlin-multiplatform/composeApp/build.gradle.kts?raw';
+import kmpAndroidManifest from '../../kotlin-multiplatform/composeApp/src/androidMain/AndroidManifest.xml?raw';
+import kmpStringsXml from '../../kotlin-multiplatform/composeApp/src/androidMain/res/values/strings.xml?raw';
+import kmpModelsKt from '../../kotlin-multiplatform/composeApp/src/commonMain/kotlin/com/gradlestudio/kmp/model/GradleModels.kt?raw';
+import kmpTemplatesKt from '../../kotlin-multiplatform/composeApp/src/commonMain/kotlin/com/gradlestudio/kmp/templates/DefaultTemplates.kt?raw';
+import kmpEngineKt from '../../kotlin-multiplatform/composeApp/src/commonMain/kotlin/com/gradlestudio/kmp/engine/GradleEngine.kt?raw';
+import kmpAppUiKt from '../../kotlin-multiplatform/composeApp/src/commonMain/kotlin/com/gradlestudio/kmp/ui/GradleStudioApp.kt?raw';
+import kmpMainActivityKt from '../../kotlin-multiplatform/composeApp/src/androidMain/kotlin/com/gradlestudio/kmp/MainActivity.kt?raw';
+import kmpDesktopMainKt from '../../kotlin-multiplatform/composeApp/src/desktopMain/kotlin/com/gradlestudio/kmp/DesktopMain.kt?raw';
+import kmpTestKt from '../../kotlin-multiplatform/composeApp/src/commonTest/kotlin/com/gradlestudio/kmp/GradleEngineTest.kt?raw';
+import kmpCiWorkflow from '../../kotlin-multiplatform/.github/workflows/build-kotlin-multiplatform.yml?raw';
 
 export const PROJECT_TEMPLATES: ProjectTemplate[] = [
   {
@@ -917,6 +932,89 @@ class ToolchainConfigTest {
     }
 }
 `,
+      },
+    ],
+  },
+  {
+    id: 'gradle-studio-kmp',
+    name: 'Gradle Studio Kotlin (Móvil + PC)',
+    subtitle: 'Compose Multiplatform · Android APK + Linux .DEB / Windows .MSI',
+    dsl: 'kotlin',
+    files: [
+      {
+        path: 'settings.gradle.kts',
+        language: 'kotlin',
+        content: kmpSettingsGradle,
+      },
+      {
+        path: 'gradle.properties',
+        language: 'properties',
+        content: kmpGradleProps,
+      },
+      {
+        path: 'gradle/libs.versions.toml',
+        language: 'text',
+        content: kmpLibsVersions,
+      },
+      {
+        path: 'build.gradle.kts',
+        language: 'kotlin',
+        content: kmpRootBuildGradle,
+      },
+      {
+        path: 'composeApp/build.gradle.kts',
+        language: 'kotlin',
+        content: kmpComposeBuildGradle,
+      },
+      {
+        path: 'composeApp/src/androidMain/AndroidManifest.xml',
+        language: 'xml',
+        content: kmpAndroidManifest,
+      },
+      {
+        path: 'composeApp/src/androidMain/res/values/strings.xml',
+        language: 'xml',
+        content: kmpStringsXml,
+      },
+      {
+        path: 'composeApp/src/commonMain/kotlin/com/gradlestudio/kmp/model/GradleModels.kt',
+        language: 'kotlin',
+        content: kmpModelsKt,
+      },
+      {
+        path: 'composeApp/src/commonMain/kotlin/com/gradlestudio/kmp/templates/DefaultTemplates.kt',
+        language: 'kotlin',
+        content: kmpTemplatesKt,
+      },
+      {
+        path: 'composeApp/src/commonMain/kotlin/com/gradlestudio/kmp/engine/GradleEngine.kt',
+        language: 'kotlin',
+        content: kmpEngineKt,
+      },
+      {
+        path: 'composeApp/src/commonMain/kotlin/com/gradlestudio/kmp/ui/GradleStudioApp.kt',
+        language: 'kotlin',
+        content: kmpAppUiKt,
+      },
+      {
+        path: 'composeApp/src/androidMain/kotlin/com/gradlestudio/kmp/MainActivity.kt',
+        language: 'kotlin',
+        content: kmpMainActivityKt,
+      },
+      {
+        path: 'composeApp/src/desktopMain/kotlin/com/gradlestudio/kmp/DesktopMain.kt',
+        language: 'kotlin',
+        content: kmpDesktopMainKt,
+      },
+      {
+        path: 'composeApp/src/commonTest/kotlin/com/gradlestudio/kmp/GradleEngineTest.kt',
+        language: 'kotlin',
+        content: kmpTestKt,
+      },
+      {
+        path: '.github/workflows/build-kotlin-multiplatform.yml',
+        language: 'text',
+        content: kmpCiWorkflow,
       },
     ],
   },

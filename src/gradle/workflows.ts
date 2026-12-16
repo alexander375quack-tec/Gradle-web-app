@@ -12,7 +12,12 @@ export function detectIsAndroidProject(
       (m) =>
         Boolean(m.androidConfig) ||
         m.plugins.some((p) => p.id.toLowerCase().includes('android'))
-    ) || files.some((f) => f.path.endsWith('src/main/AndroidManifest.xml'))
+    ) ||
+    files.some(
+      (f) =>
+        f.path.endsWith('src/main/AndroidManifest.xml') ||
+        f.path.endsWith('src/androidMain/AndroidManifest.xml')
+    )
   );
 }
 
